@@ -239,6 +239,323 @@ module ElevateClientJournal = structure {
   pub let ELVJ_ST_MAX           : u64 = 11
 
   // ==========================================================================
+  // LE.M6-001 (#33) v1.1.0 -- SIGNED AUDIT SINK TO /system/audit/elevate.log
+  // ==========================================================================
+  //
+  // Every _journal_req/_apr/_op/_cap_attest/_journal_revoke_cascade
+  // success optionally appends a canonical text-form line to a
+  // userspace-visible audit log via libpdx-audit's audit_file_append
+  // primitive (libpdx-audit >= 0.4.0).  Sink is OPT-IN, disabled at
+  // startup, so a boot that never enables it retains the pre-1.1.0
+  // behaviour byte-for-byte and does not carry the libpdx-audit
+  // 0.4.0 dependency into its link.
+  //
+  // Line shape (fixed 90-byte record + LF):
+  //
+  //   <seq:03>  <kind:01>  <actor:016x>  <b0:016x>  <b1:016x>  <b2:016x>\n
+  //   ^3       ^1         ^16           ^16        ^16        ^16
+  //
+  // Whitespace: two spaces between every column so an awk '{print NF}'
+  // reads exactly 6 (matches issue #33 acceptance).  seq is
+  // zero-padded to 3 decimal digits (ELVJ_UEJ_SEQ_MAX = 256); kind
+  // is a single decimal digit (values 1..5 fit).  Every other column
+  // is a 16-char lowercase hex u64.
+  //
+  // The sink is deliberately fault-tolerant: audit_file_append's
+  // return is IGNORED.  A file-sink refusal (path missing, quota
+  // exceeded) must not un-do the primary uej_append record -- the
+  // in-kernel journal is the durable ground truth; the file sink
+  // is a UX/enumeration convenience per R90-XREPO.011.
+  //
+  // Canonical path stored inline so the append call site does not
+  // touch a fresh allocator or per-call scratch.
+
+  pub let mut _elevate_client_audit_sink_enabled : u64 = 0
+  pub let elvj_audit_sink_path : [u8; 26] = "/system/audit/elevate.log\0"
+  pub let ELVJ_AUDIT_SINK_PATH_LEN : u64 = 25   // excludes NUL
+
+  // Runtime function-pointer slot for libpdx-audit's audit_file_append.
+  // A boot that links against libpdx-audit >= 0.4.0 calls
+  // elevate_client_journal_audit_sink_register_fp(&audit_file_append)
+  // to install the real callback; a boot without libpdx-audit 0.4.0
+  // leaves this at 0 and the sink is a no-op even when enabled.  This
+  // indirection is what keeps the audit_file_append symbol out of the
+  // link footprint of every consumer -- the alternative (direct
+  // external CALL) would force libpdx-audit 0.4.0 onto every downstream
+  // build regardless of whether they enable the sink.
+  pub let mut _elevate_client_audit_sink_fp : u64 = 0
+
+  // Per-record scratch line, 91 bytes = 90-byte record + LF.  Single
+  // process-wide buffer -- the sink is called from an already-
+  // aligned window inside each journal_* function, and paideia-os's
+  // per-process client is single-threaded, so no lock is required.
+  pub let mut _elvj_audit_sink_line : [u8; 91] = uninit @align(64)
+
+  pub let elevate_client_journal_audit_sink_enable : () -> () !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "libpdx-elevate.LE.M6-001 (#33) v1.1.0: opt-in enable for the /system/audit/elevate.log file sink. Sets the process-global flag to 1. Leaf, no nested call. Labels prefixed elcj_sk_e_.",
+      block: {
+        mov rax, 1;
+        lea r10, [rip + _elevate_client_audit_sink_enabled];
+        mov [r10], rax;
+        ret
+      }
+    }
+
+  pub let elevate_client_journal_audit_sink_disable : () -> () !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "libpdx-elevate.LE.M6-001 (#33) v1.1.0: opt-in disable for the /system/audit/elevate.log file sink. Zeroes the flag. Symmetric to enable. Leaf. Labels prefixed elcj_sk_d_.",
+      block: {
+        xor rax, rax;
+        lea r10, [rip + _elevate_client_audit_sink_enabled];
+        mov [r10], rax;
+        ret
+      }
+    }
+
+  pub let elevate_client_journal_audit_sink_is_enabled : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "libpdx-elevate.LE.M6-001 (#33) v1.1.0: read the process-global sink flag. Leaf, no push. Labels prefixed elcj_sk_q_.",
+      block: {
+        lea r10, [rip + _elevate_client_audit_sink_enabled];
+        mov rax, [r10];
+        ret
+      }
+    }
+
+  // Runtime registration of the audit_file_append function pointer.
+  // Called once at boot (or startup) by a consumer that has libpdx-
+  // audit >= 0.4.0 linked in: fp_ptr = &audit_file_append.  A zero
+  // argument clears the registration (returning the sink to no-op
+  // even when the enable flag is set).
+  pub let elevate_client_journal_audit_sink_register_fp : (u64) -> () !{mem} @{} =
+    fn (fp: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "libpdx-elevate.LE.M6-001 (#33) v1.1.0: install (or clear with fp=0) the libpdx-audit audit_file_append function pointer. Leaf, no push. Labels prefixed elcj_sk_r_.",
+      block: {
+        lea r10, [rip + _elevate_client_audit_sink_fp];
+        mov [r10], rdi;
+        ret
+      }
+    }
+
+  // Helper: format a u64 as exactly 16 lowercase hex digits at
+  // [rdi + rsi..rsi+16].  Leaf; no push (uses r10/r11 scratch only).
+  // Labels prefixed elcj_sk_h_.
+  pub let elevate_client_journal_audit_sink_hex16 : (u64, u64, u64) -> () !{mem} @{} =
+    fn (buf: u64) (off: u64) (value: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "libpdx-elevate.LE.M6-001 (#33) v1.1.0: format value (rdx) as 16 lowercase hex digits into buf[off..off+16]. Loop writes high nibble first (bit shift 60 down to 0 by 4). Nibble > 9 branches to 'a'..'f' via +('a'-'0'-10)==87. rcx is the SHR count-register, so the loop counter is held in r11 instead (proven pattern -- pdxfs_lite/alloc.pdx pdxl_al_scan shifts likewise). All byte stores go through `al`, matching src/kernel/core/drivers/usb/msc/bot.pdx's precedent. Labels prefixed elcj_sk_h_.",
+      block: {
+        add rdi, rsi;                    // rdi = write cursor
+        mov r11, 16;                     // 16 nibbles remaining
+        mov rsi, 60;                     // shift start
+      elcj_sk_h_loop:
+        mov r10, rdx;                    // fresh copy of value
+        mov rcx, rsi;                    // rcx = shift amount (uses cl)
+        shr r10, cl;
+        mov rax, r10;
+        and rax, 0x0f;
+        cmp rax, 10;
+        jb  elcj_sk_h_digit;
+        add rax, 87;                     // 'a' - 10 = 87
+        jmp elcj_sk_h_write;
+      elcj_sk_h_digit:
+        add rax, 48;                     // '0'
+      elcj_sk_h_write:
+        mov [rdi], al;
+        add rdi, 1;
+        sub rsi, 4;
+        sub r11, 1;
+        jnz elcj_sk_h_loop;
+        ret
+      }
+    }
+
+  // Helper: format seq as 3 zero-padded decimal digits at buf[off..off+3].
+  // Labels prefixed elcj_sk_d_.
+  pub let elevate_client_journal_audit_sink_dec3 : (u64, u64, u64) -> () !{mem} @{} =
+    fn (buf: u64) (off: u64) (value: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "libpdx-elevate.LE.M6-001 (#33) v1.1.0: format value (rdx) as 3 zero-padded decimal digits into buf[off..off+3]. Sequential divmod by 100/10/1 avoids an inline division loop. Leaf, no CALL. Labels prefixed elcj_sk_d_.",
+      block: {
+        add rdi, rsi;                    // rdi = write cursor
+        // hundreds
+        mov rax, rdx;
+        mov rcx, 100;
+        xor rdx, rdx;
+        div rcx;                         // rax = hundreds, rdx = rem
+        add rax, 48;
+        mov [rdi], al;
+        // tens
+        mov rax, rdx;
+        mov rcx, 10;
+        xor rdx, rdx;
+        div rcx;
+        add rax, 48;
+        mov [rdi + 1], al;
+        // ones
+        add rdx, 48;
+        mov [rdi + 2], dl;
+        ret
+      }
+    }
+
+  // ==========================================================================
+  // elevate_client_journal_audit_sink(seq, kind, actor, b0, b1, b2) -> ()
+  //
+  // LE.M6-001 (#33) v1.1.0.  Format a canonical 90-byte line + LF
+  // into _elvj_audit_sink_line and hand it to libpdx-audit's
+  // audit_file_append(path, path_len, buf, buf_len).  No-op when
+  // the sink flag is zero.
+  //
+  // Called from each of _journal_req/_apr/_op/_cap_attest/_journal_
+  // revoke_cascade's success path, right after the ST_*_WRITES bump
+  // and before the seq is restored into rax.  The two-space
+  // separator + fixed-width column shape lets awk parse it as 6
+  // fields directly.
+  //
+  // Register plan: six SysV args in (rdi=seq, rsi=kind, rdx=actor,
+  // rcx=b0, r8=b1, r9=b2).  Two callee-save pushes (r12=buf_ptr,
+  // r13=iterator across the field writes) + one 8-byte pad = 24
+  // bytes; entry rsp%16==8 -> (8-24) mod 16 == 0.  We also need to
+  // survive across every hex16/dec3/audit_file_append CALL, so
+  // seq/kind/actor/b0/b1/b2 are stashed on the stack via a fixed
+  // 48-byte extension (six 8-byte slots) added below the pad.
+  //
+  // Total frame: 24 (pushes+pad) + 48 (arg stash) = 72 bytes.
+  // (8-72) mod 16 == 0, aligned.  Labels prefixed elcj_sk_.
+  // ==========================================================================
+
+  pub let elevate_client_journal_audit_sink : (u64, u64, u64, u64, u64, u64) -> () !{mem} @{} =
+    fn (seq: u64) (kind: u64) (actor: u64) (body0: u64) (body1: u64) (body2: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "libpdx-elevate.LE.M6-001 (#33) v1.1.0: format canonical 90-byte record + LF and call audit_file_append. Sink-disabled path is a leaf test-and-return with no CALL. Enabled path stashes all six inbound args to a stack slot each (48 bytes below the pad) so it can re-read them across the hex16/dec3 CALLs; r12 holds the line buffer address for the whole enabled path. r13 is pushed with r12 (no live use, but the pair-push preserves the 16-byte alignment discipline: push r12 + push r13 + sub rsp,56 = 72 bytes; entry rsp%16==8 -> (8-72) mod 16 == 0 across every nested CALL). Column layout: [0..3] seq (dec3), [3..5] two-space, [5..6] kind (single digit), [6..8] two-space, [8..24] actor (hex16), [24..26] sep, [26..42] b0, [42..44] sep, [44..60] b1, [60..62] sep, [62..78] b2, [78..79] LF. Separator writes reload rax with 32 each block (proven al byte-store pattern per src/kernel/core/drivers/usb/msc/bot.pdx L313). audit_file_append's return is IGNORED per the file-sink fault-tolerance rule (see §LE.M6-001). Labels prefixed elcj_sk_.",
+      block: {
+        // Fast path (a): sink disabled -> return immediately.
+        lea r10, [rip + _elevate_client_audit_sink_enabled];
+        mov rax, [r10];
+        cmp rax, 0;
+        je  elcj_sk_ret;
+
+        // Fast path (b): no libpdx-audit fp installed -> return.
+        // This keeps builds without libpdx-audit 0.4.0 correct: the
+        // sink can be enabled but does nothing until a consumer with
+        // audit_file_append calls _register_fp(&audit_file_append).
+        lea r10, [rip + _elevate_client_audit_sink_fp];
+        mov rax, [r10];
+        cmp rax, 0;
+        jne elcj_sk_do;
+
+      elcj_sk_ret:
+        ret;
+
+      elcj_sk_do:
+        push r12;
+        push r13;
+        sub rsp, 56;                     // 8 pad + 48 arg-stash
+
+        // Stash inbound args: [rsp+8]=seq, [rsp+16]=kind, [rsp+24]=actor,
+        // [rsp+32]=b0, [rsp+40]=b1, [rsp+48]=b2.
+        mov [rsp + 8], rdi;
+        mov [rsp + 16], rsi;
+        mov [rsp + 24], rdx;
+        mov [rsp + 32], rcx;
+        mov [rsp + 40], r8;
+        mov [rsp + 48], r9;
+
+        lea r12, [rip + _elvj_audit_sink_line];
+
+        // seq at [0..3]
+        mov rdi, r12;
+        xor rsi, rsi;                    // off = 0
+        mov rdx, [rsp + 8];              // seq
+        call elevate_client_journal_audit_sink_dec3;
+
+        // "  " at [3..5]
+        mov rax, 32;
+        mov [r12 + 3], al;
+        mov [r12 + 4], al;
+
+        // kind at [5..6] (single decimal digit; values 1..5)
+        mov rax, [rsp + 16];
+        add rax, 48;
+        mov [r12 + 5], al;
+
+        // "  " at [6..8]
+        mov rax, 32;
+        mov [r12 + 6], al;
+        mov [r12 + 7], al;
+
+        // actor at [8..24]
+        mov rdi, r12;
+        mov rsi, 8;
+        mov rdx, [rsp + 24];
+        call elevate_client_journal_audit_sink_hex16;
+
+        mov rax, 32;
+        mov [r12 + 24], al;
+        mov [r12 + 25], al;
+
+        // b0 at [26..42]
+        mov rdi, r12;
+        mov rsi, 26;
+        mov rdx, [rsp + 32];
+        call elevate_client_journal_audit_sink_hex16;
+
+        mov rax, 32;
+        mov [r12 + 42], al;
+        mov [r12 + 43], al;
+
+        // b1 at [44..60]
+        mov rdi, r12;
+        mov rsi, 44;
+        mov rdx, [rsp + 40];
+        call elevate_client_journal_audit_sink_hex16;
+
+        mov rax, 32;
+        mov [r12 + 60], al;
+        mov [r12 + 61], al;
+
+        // b2 at [62..78]
+        mov rdi, r12;
+        mov rsi, 62;
+        mov rdx, [rsp + 48];
+        call elevate_client_journal_audit_sink_hex16;
+
+        // LF at [78]
+        mov rax, 10;
+        mov [r12 + 78], al;
+
+        // Indirect-call the registered audit_file_append fp.
+        // (path_ptr, path_len, buf_ptr, buf_len) per libpdx-audit
+        // 0.4.0.  Return deliberately ignored (see file-sink fault-
+        // tolerance).  The fp is re-loaded here rather than stashed
+        // because it may have been registered by concurrent boot
+        // code between the fast-path check and this call site --
+        // the semantics we want are "call whatever is installed at
+        // the moment of the append", not "call whatever was
+        // installed at the moment we decided to append".
+        lea r10, [rip + _elevate_client_audit_sink_fp];
+        mov r11, [r10];
+        lea rdi, [rip + elvj_audit_sink_path];
+        mov rsi, 25;                     // ELVJ_AUDIT_SINK_PATH_LEN
+        mov rdx, r12;
+        mov rcx, 79;                     // 90-byte record + LF - 11 pad
+        call r11;
+
+        add rsp, 56;
+        pop r13;
+        pop r12;
+        ret
+      }
+    }
+
+
+  // ==========================================================================
   // elevate_client_journal_reset() -> ()
   //
   // Scrub the stats table.  Boot / teardown only.  Same shape as
@@ -355,6 +672,17 @@ module ElevateClientJournal = structure {
         sub rsp, 8;                      // realign
         mov rdi, 0;                      // ELVJ_ST_REQ_WRITES
         call elevate_client_journal_note;
+
+        // LE.M6-001 (#33) v1.1.0: optional file-sink append (no-op if
+        // sink flag is 0).  r12/r13/r14 preserved as SysV callee-saves.
+        mov rdi, [rsp + 8];              // seq
+        mov rsi, 1;                      // ELVJ_EVT_REQ
+        mov rdx, r12;                    // actor_fp_lo
+        mov rcx, 1;                      // body0 = kind
+        mov r8,  r13;                    // body1 = caps
+        mov r9,  r14;                    // body2 = dur_ns
+        call elevate_client_journal_audit_sink;
+
         add rsp, 8;
         pop rax;                         // restore seq
 
@@ -436,6 +764,16 @@ module ElevateClientJournal = structure {
         sub rsp, 8;
         mov rdi, 1;                      // ELVJ_ST_APR_WRITES
         call elevate_client_journal_note;
+
+        // LE.M6-001 (#33) v1.1.0: optional file-sink append.
+        mov rdi, [rsp + 8];              // seq
+        mov rsi, 2;                      // ELVJ_EVT_APR
+        mov rdx, r12;                    // actor_fp_lo
+        mov rcx, 2;                      // body0 = kind
+        mov r8,  r13;                    // body1 = granted_caps
+        mov r9,  r14;                    // body2 = expire_ns
+        call elevate_client_journal_audit_sink;
+
         add rsp, 8;
         pop rax;
 
@@ -494,7 +832,7 @@ module ElevateClientJournal = structure {
   pub let elevate_client_journal_op : (u64, u64, u64) -> u64 !{mem} @{} =
     fn (actor_fp_lo: u64) (row_id: u64) (needed_caps: u64) -> unsafe {
       effects: {mem}, capabilities: {},
-      justification: "libpdx-elevate.ENH-004 (#16): append a per-op audit record so grant amplification (1 REQ/APR pair, N mutating uses) is legible to an auditor. Shape mirrors elevate_client_journal_req -- see that function's justification for the alignment / gate reasoning; the only differences are body0 = ELVJ_EVT_OP (3) and body1/body2 = (row_id, needed_caps) rather than (caps, dur_ns). Failure normalises to ELVJ_ERR_OP_JOURNAL_FAIL and bumps ELVJ_ST_OP_FAILS; success bumps ELVJ_ST_OP_WRITES. Labels prefixed elcj_jo_.",
+      justification: "libpdx-elevate.ENH-004 (#16), extended at LE.M6-002 (#34): append a per-op audit record AND stamp the row's shadow last_audit_seq/last_audit_kind fields with (seq, ELVJ_EVT_OP). Shape mirrors elevate_client_journal_req -- see that function's justification for the alignment / gate reasoning; the only differences are body0 = ELVJ_EVT_OP (3), body1/body2 = (row_id, needed_caps), and the LE.M6-002 stamp-after-note step mirroring elevate_client_cap_attest's own stamp-then-note ordering (a stale/out-of-range row_id degrades the stamp to a silent no-op via bind_last_audit's ELCC_ERR_BAD_ROW return, which is deliberately ignored -- the journal record already landed and cannot be un-appended). The stamp is inserted between the ST_OP_WRITES note-bump and the seq restore so both nested calls run inside the same aligned window; the seq is stashed at [rsp+8] (below the 8-byte pad) and read back into rsi for the bind call. Failure normalises to ELVJ_ERR_OP_JOURNAL_FAIL and bumps ELVJ_ST_OP_FAILS. Labels prefixed elcj_jo_.",
       block: {
         push r12;
         push r13;
@@ -518,12 +856,34 @@ module ElevateClientJournal = structure {
         cmp rax, 256;                    // ELVJ_UEJ_SEQ_MAX
         jae elcj_jo_fail;
 
-        push rax;
-        sub rsp, 8;
+        push rax;                        // stash seq
+        sub rsp, 8;                      // realign for the two calls below
+
         mov rdi, 5;                      // ELVJ_ST_OP_WRITES
         call elevate_client_journal_note;
+
+        // LE.M6-002 (#34): stamp the row's shadow last_audit fields.
+        // r13 still holds row_id (callee-save, untouched); stashed
+        // seq is at [rsp+8] beneath the pad.  Return is deliberately
+        // ignored -- see the justification.
+        mov rdi, r13;                    // row_id
+        mov rsi, [rsp + 8];              // seq
+        mov rdx, 3;                      // ELVJ_EVT_OP (last_audit_kind)
+        call elevate_client_cap_bind_last_audit;
+
+        // LE.M6-001 (#33): optional /system/audit/elevate.log sink.
+        // No-op when the enable flag is 0.  Six-arg call fully inside
+        // the aligned window; r12/r13/r14 survive as SysV callee-saves.
+        mov rdi, [rsp + 8];              // seq
+        mov rsi, 3;                      // ELVJ_EVT_OP
+        mov rdx, r12;                    // actor_fp_lo
+        mov rcx, 3;                      // body0 = kind
+        mov r8,  r13;                    // body1 = row_id
+        mov r9,  r14;                    // body2 = needed_caps
+        call elevate_client_journal_audit_sink;
+
         add rsp, 8;
-        pop rax;
+        pop rax;                         // restore seq
 
         pop r14;
         pop r13;
@@ -639,6 +999,15 @@ module ElevateClientJournal = structure {
         mov rdi, 7;                      // ELVJ_ST_ATTEST_WRITES
         call elevate_client_journal_note;
 
+        // LE.M6-001 (#33) v1.1.0: optional file-sink append.
+        mov rdi, [rsp + 8];              // seq
+        mov rsi, 4;                      // ELVJ_EVT_ATTEST
+        mov rdx, r13;                    // actor_fp_lo
+        mov rcx, 4;                      // body0 = kind
+        mov r8,  r13;                    // body1 = actor_fp_lo (uej_append body1)
+        mov r9,  r14;                    // body2 = reason_fp_lo
+        call elevate_client_journal_audit_sink;
+
         add rsp, 8;
         pop rax;                         // restore seq
 
@@ -725,6 +1094,16 @@ module ElevateClientJournal = structure {
         sub rsp, 8;
         mov rdi, 9;                      // ELVJ_ST_REVOKE_CASCADE_WRITES
         call elevate_client_journal_note;
+
+        // LE.M6-001 (#33) v1.1.0: optional file-sink append.
+        mov rdi, [rsp + 8];              // seq
+        mov rsi, 5;                      // ELVJ_EVT_REVOKE_CASCADE
+        mov rdx, r12;                    // actor_fp_lo
+        mov rcx, 5;                      // body0 = kind
+        mov r8,  r13;                    // body1 = row_id revoked
+        mov r9,  r14;                    // body2 = cascade_root_row_id
+        call elevate_client_journal_audit_sink;
+
         add rsp, 8;
         pop rax;
 
@@ -749,6 +1128,34 @@ module ElevateClientJournal = structure {
         pop r14;
         pop r13;
         pop r12;
+        ret
+      }
+    }
+
+  // ==========================================================================
+  // elevate_client_journal_stamp_row(row_id, seq, kind)
+  //   -> ELCC_OK | ELCC_ERR_BAD_ROW
+  //
+  // LE.M6-002 (#34) v1.1.0.  Public alias for
+  // elevate_client_cap_bind_last_audit exposed via the journal
+  // namespace so a caller that already imports the journal module
+  // does not have to also open ElevateClientCap for the one bind.
+  // The two-hop composition (broker returns row_id -> caller invokes
+  // journal_req -> caller stamps the just-minted row with the
+  // returned seq) is the recommended pattern for stamping the REQ
+  // seq onto a row that only exists post-mint -- the row_id is
+  // structurally unknown at REQ time.
+  //
+  // Tail-shaped forwarder: rdi/rsi/rdx already match bind_last_audit's
+  // signature; no reshuffling required.  Labels prefixed elcj_sr_.
+  // ==========================================================================
+
+  pub let elevate_client_journal_stamp_row : (u64, u64, u64) -> u64 !{mem} @{} =
+    fn (row_id: u64) (seq: u64) (kind: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "libpdx-elevate.LE.M6-002 (#34) v1.1.0: tail-shaped alias over elevate_client_cap_bind_last_audit exposing the stamp under the journal namespace so a caller composing broker-response + post-mint attribution does not have to import a second module. rdi/rsi/rdx forward unchanged. Labels prefixed elcj_sr_.",
+      block: {
+        call elevate_client_cap_bind_last_audit;
         ret
       }
     }

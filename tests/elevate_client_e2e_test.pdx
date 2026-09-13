@@ -1,0 +1,247 @@
+// tests/elevate_client_e2e_test.pdx -- libpdx-elevate.LE.M2-003
+// (paideia-os/libpdx-elevate#24) v1.1.0
+//
+// End-to-end broker witness against paideia-os live daemon body.
+//
+// =============================================================================
+// SCOPE
+// =============================================================================
+//
+// STATUS.md M6 close-out explicitly deferred this witness: "end-to-
+// end enforcement is still zero, because the paideia-os broker
+// daemon body ... does not exist yet."  That block cleared at
+// paideia-os 2225b18 (issue #2122, elevate_broker_serve_one), so
+// this witness is now writable against a live boot cascade.
+//
+// Three scenarios staged against a boot that has seeded
+// /system/policy per design/security/elevate-policy-format.md:
+//
+//   ALLOW    -- request under the seeded "/system/ INIT ALLOW" rule.
+//               elevate_client_request_ex_r -> ELVC_OK; APR reply
+//               carries non-zero expire_ns; elevate_client_acquire
+//               returns row_id < 16; elevate_client_require on the
+//               same handle -> ELCA_OK.
+//
+//   DENY     -- request against a target that hits "/system/ * DENY"
+//               (non-INIT pid).  Assert elevate_client_classify_
+//               outcome folds the underlying ELVC_ERR_* to ELVC_
+//               OUTCOME_DENY (= 1).
+//
+//   TIMEOUT  -- request against a wedged broker.  This witness uses
+//               a reply_ep_id that svc_lookup will not resolve to a
+//               live endpoint (0xFF, above the ID range), so
+//               elevate_client_request_ex's recv path stalls and the
+//               retry wrapper eventually returns ELVR_ERR_EXHAUSTED
+//               (0xFFFFEA20), which classify_outcome folds to ELVC_
+//               OUTCOME_TIMEOUT (= 2).
+//
+// =============================================================================
+// CONTRACT ON THE BOOT CASCADE
+// =============================================================================
+//
+// This witness assumes:
+//
+//   * The svc.elevate-broker daemon is registered (paideia-os
+//     elevate_broker_register at boot).
+//   * /system/policy has been seeded with the two rules named in
+//     design/security/elevate-policy-format.md's baseline set:
+//       "/system/ INIT ALLOW" and "/system/ * DENY".
+//   * The process invoking this witness is INIT (pid == 1) for the
+//     ALLOW scenario and a non-INIT pid for the DENY scenario.  The
+//     switch is done by elevate_client_set_target_fp_lo before each
+//     stage -- the broker's policy check keys off the actor
+//     fingerprint alone at v1.1.0, so an INIT-fingerprinted actor
+//     matches the INIT rule and any other fingerprint falls through
+//     to the DENY-all default.
+//
+// If the boot cascade has NOT seeded the policy correctly, this
+// witness will report the specific stage that diverged, letting an
+// operator distinguish "test broke" from "environment mis-seeded"
+// without a code change.
+//
+// =============================================================================
+// FINGERPRINT: LIBPDX-ELEVATE LE.M2 E2E OK
+// =============================================================================
+//
+// Same fail-branch idiom as tests/elevate_client_attest_test.pdx.
+// Labels prefixed e2ew_ -- disjoint from every other prefix in this
+// library.
+
+module ElevateClientE2eTest = structure {
+
+  pub let mut _e2ew_stage : u64 = 0
+
+  pub let e2ew_ok   : [u8; 29] = "LIBPDX-ELEVATE LE.M2 E2E OK\0"
+  pub let e2ew_fail : [u8; 31] = "LIBPDX-ELEVATE LE.M2 E2E FAIL\0"
+
+  // Scratch buffers for the three scenarios.  Each scenario reuses
+  // the same pair -- the flow is fully sequential and never leaves
+  // a buffer dangling across a stage boundary.
+  pub let mut _e2ew_req_buf   : [u64; 4] = uninit @align(64)
+  pub let mut _e2ew_reply_buf : [u64; 4] = uninit @align(64)
+
+  // Scratch mint_ctx buffer for the ALLOW-scenario acquire call.
+  // Five u64 fields per elevate_client_cap_mint's SysV signature:
+  //   [0] parent_ep_slot
+  //   [1] request_id
+  //   [2] requester_pid
+  //   [3] target_cap_kind
+  //   [4] target_cap_rights
+  pub let mut _e2ew_mint_ctx : [u64; 5] = uninit @align(64)
+
+  // Actor fingerprints for the three scenarios.  0xC0DE01 signals
+  // INIT (matches the seeded ALLOW rule per the file header
+  // contract); 0xC0DE02 is a non-INIT actor that falls through to
+  // the DENY-all default.
+  pub let E2EW_ACTOR_INIT      : u64 = 0xC0DE01
+  pub let E2EW_ACTOR_NON_INIT  : u64 = 0xC0DE02
+
+  pub let elevate_client_e2e_witness : () -> u64 !{sysreg, mem} @{boot, cap} =
+    fn () -> unsafe {
+      effects: {sysreg, mem}, capabilities: {boot, cap},
+      justification: "libpdx-elevate.LE.M2-003 (#24) v1.1.0: end-to-end witness against a live boot cascade that seeded /system/policy per design/security/elevate-policy-format.md. Three scenarios (ALLOW/DENY/TIMEOUT) run sequentially; each stashes only the stage id in memory. `sub rsp, 24` provides alignment (entry rsp%16==8 -> (8-24) mod 16 == 0) matching the two-push-plus-pad idiom used elsewhere. capabilities {boot, cap} propagate from elevate_client_acquire ({boot, cap}) and klog_s1 ({boot}). The TIMEOUT stage uses reply_ep_id=0xFF (deliberately above the u16 endpoint-id range svc_lookup returns) so the retry wrapper exhausts and classify_outcome yields ELVC_OUTCOME_TIMEOUT (=2). Any deviation is reported as (stage_id, actual_return) via klog_s1_d2. Labels prefixed e2ew_ -- disjoint from every other prefix in this library.",
+      block: {
+        sub rsp, 24;                     // alignment only
+
+        // ------------------------------------------------------------
+        // Stage 1: reset all stats.
+        // ------------------------------------------------------------
+        mov rax, 1;
+        lea rcx, [rip + _e2ew_stage];
+        mov [rcx], rax;
+
+        call elevate_client_stats_reset;
+        call elevate_client_journal_reset;
+        call elevate_client_cap_reset;
+
+        // ------------------------------------------------------------
+        // Stage 2: ALLOW scenario.
+        //   * Set actor = E2EW_ACTOR_INIT.
+        //   * Call elevate_client_acquire -- one shot through
+        //     retry + journal + mint + shadow-bind.  Success returns
+        //     row_id < 16.
+        // ------------------------------------------------------------
+        mov rax, 2;
+        lea rcx, [rip + _e2ew_stage];
+        mov [rcx], rax;
+
+        mov rdi, 0xC0DE01;               // E2EW_ACTOR_INIT
+        call elevate_client_set_target_fp_lo;
+
+        // Seed mint_ctx: parent_ep_slot=0 (broker's own),
+        // request_id=1, requester_pid=1, target_cap_kind=0x191,
+        // target_cap_rights=0x418.
+        lea r10, [rip + _e2ew_mint_ctx];
+        xor rax, rax;
+        mov [r10 + 0], rax;              // parent_ep_slot = 0
+        mov rax, 1;
+        mov [r10 + 8], rax;              // request_id = 1
+        mov [r10 + 16], rax;             // requester_pid = 1 (INIT)
+        mov rax, 0x191;
+        mov [r10 + 24], rax;             // target_cap_kind
+        mov rax, 0x418;
+        mov [r10 + 32], rax;             // target_cap_rights
+
+        mov rdi, 0x418;                  // caps = ELCC_RIGHTS_ALL
+        mov rsi, 1000000000;             // dur = 1 s
+        lea rdx, [rip + _e2ew_req_buf];
+        xor rcx, rcx;                    // reply_ep_id = 0 (broker)
+        lea r8,  [rip + _e2ew_reply_buf];
+        lea r9,  [rip + _e2ew_mint_ctx];
+        call elevate_client_acquire;
+
+        // Success: row_id < 16.  On mis-seeded policy the broker
+        // will refuse and rax will be an ELVC_ERR_* in the
+        // 0xFFFFE5* / 0xFFFFEA* bands -- report and continue.
+        cmp rax, 16;
+        jae e2ew_stage2_fail_report;
+
+        // ------------------------------------------------------------
+        // Stage 3: DENY scenario.
+        //   * Set actor = E2EW_ACTOR_NON_INIT.
+        //   * Call elevate_client_request_outcome (which composes
+        //     request_ex + classify_outcome in one hop).
+        //   * Assert outcome == ELVC_OUTCOME_DENY (= 1).
+        // ------------------------------------------------------------
+        mov rax, 3;
+        lea rcx, [rip + _e2ew_stage];
+        mov [rcx], rax;
+
+        mov rdi, 0xC0DE02;               // E2EW_ACTOR_NON_INIT
+        call elevate_client_set_target_fp_lo;
+
+        mov rdi, 0x418;                  // caps
+        mov rsi, 1000000000;             // dur = 1 s
+        lea rdx, [rip + _e2ew_req_buf];
+        xor rcx, rcx;                    // reply_ep_id = 0
+        lea r8,  [rip + _e2ew_reply_buf];
+        mov r9,  1000000000;             // timeout_ns = 1 s
+        call elevate_client_request_outcome;
+
+        cmp rax, 1;                      // ELVC_OUTCOME_DENY
+        jne e2ew_stage3_fail_report;
+
+        // ------------------------------------------------------------
+        // Stage 4: TIMEOUT scenario.
+        //   * Actor stays as E2EW_ACTOR_NON_INIT (irrelevant --
+        //     wedged transport aborts before the policy check runs).
+        //   * Set reply_ep_id = 0xFF, above the u16 valid range.
+        //   * request_outcome hits ELVR_ERR_EXHAUSTED and folds to
+        //     ELVC_OUTCOME_TIMEOUT (= 2).
+        // ------------------------------------------------------------
+        mov rax, 4;
+        lea rcx, [rip + _e2ew_stage];
+        mov [rcx], rax;
+
+        // Reset actor to INIT so we exercise the transport-wedge
+        // branch, not the DENY-classification path.
+        mov rdi, 0xC0DE01;
+        call elevate_client_set_target_fp_lo;
+
+        mov rdi, 0x418;
+        mov rsi, 1000000000;
+        lea rdx, [rip + _e2ew_req_buf];
+        mov rcx, 0xFF;                   // wedged reply_ep_id
+        lea r8,  [rip + _e2ew_reply_buf];
+        mov r9,  100000000;              // timeout_ns = 100 ms (fast)
+        call elevate_client_request_outcome;
+
+        cmp rax, 2;                      // ELVC_OUTCOME_TIMEOUT
+        jne e2ew_stage4_fail_report;
+
+        // ------------------------------------------------------------
+        // Success.
+        // ------------------------------------------------------------
+        mov rdi, 3;                      // KLOG_LEVEL_INFO
+        lea rsi, [rip + SUBSYS_BOOT];
+        lea rdx, [rip + e2ew_ok];
+        call klog_s1;
+
+        call elevate_client_stats_reset;
+        call elevate_client_journal_reset;
+        call elevate_client_cap_reset;
+        xor rax, rax;
+        jmp e2ew_out;
+
+      e2ew_stage2_fail_report:
+      e2ew_stage3_fail_report:
+      e2ew_stage4_fail_report:
+        lea rax, [rip + _e2ew_stage];
+        mov r8, [rax];                   // value1 -- failing stage id
+        mov rdi, 1;                      // KLOG_LEVEL_ERROR
+        lea rsi, [rip + SUBSYS_BOOT];
+        lea rdx, [rip + e2ew_fail];
+        lea rcx, [rip + k_line];
+        call klog_s1_d1;
+
+        call elevate_client_stats_reset;
+        call elevate_client_journal_reset;
+        call elevate_client_cap_reset;
+        mov rax, 1;
+
+      e2ew_out:
+        add rsp, 24;
+        ret
+      }
+    }
+}

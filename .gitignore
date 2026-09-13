@@ -1,0 +1,18 @@
+# libpdx-elevate — build/tooling artifacts.  Source stays checked in.
+
+# Build outputs.
+build-out/
+*.pdxobj
+*.pdxlib
+*.o
+*.a
+
+# Editor / OS scratch.
+*~
+*.swp
+*.swo
+.DS_Store
+
+# Local ad-hoc scratch / notes not intended for the repo.
+scratch/
+.notes/

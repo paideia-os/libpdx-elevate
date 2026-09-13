@@ -8,6 +8,131 @@ covers.
 
 ---
 
+## v1.1.0 — 2026-09-13 (Wave J)
+
+### LE.M2-001 (#23) — swap `elevate_client_cap_narrow_stub` to real `cap_narrow_rights`
+
+- **`src/elevate_client_cap.pdx`**: New `elevate_client_cap_narrow(rights_in)`
+  calls libpdx-cap's `cap_narrow_rights(kind=ELCC_KIND_ELEVATE_CHANNEL,
+  rights_in)` (satellite `f472530`, ENH-008) INDIRECTLY through a runtime-
+  registered function pointer.  A consumer with libpdx-cap linked in
+  installs the callback at boot via `elevate_client_cap_narrow_register_fp
+  (&cap_narrow_rights)`; before that install, the narrow is an identity
+  passthrough (matches the pre-1.1.0 stub byte-for-byte).  The fp-
+  indirection shape lets libpdx-elevate v1.1.0 ship without forcing
+  libpdx-cap onto every downstream link line — the sat's presence is
+  orthogonal to whether narrowing is exercised, matching the LE.M6-001
+  audit-sink pattern.  The pre-1.1.0 stub is retained as a deprecated
+  compat shim; removal no earlier than v2.0.  `ELCC_NOTE_NO_NARROW =
+  0xFFFFEA37` is retired to **RESERVED-DO-NOT-REUSE** — a downstream that
+  still equality-checks it now produces a dead-comparison at build time
+  rather than a silent behaviour drift.
+- **`deps.list`**: `libpdx-cap >= 0.2.0` flips PENDING → LANDED with the
+  ENH-008 satellite pin.
+- **`src/elevate_client_acquire.pdx`**: header comment retargeted to the real
+  narrow entry point.
+
+### LE.M2-003 (#24) — end-to-end broker witness against paideia-os live daemon
+
+- **`tests/elevate_client_e2e_test.pdx`** (new): boot witness running
+  ALLOW / DENY / TIMEOUT scenarios against a boot cascade that seeded
+  `/system/policy` per `design/security/elevate-policy-format.md`.  ALLOW
+  drives `elevate_client_acquire` end-to-end and asserts `row_id < 16`;
+  DENY drives `elevate_client_request_outcome` and asserts
+  `ELVC_OUTCOME_DENY` (=1); TIMEOUT uses `reply_ep_id = 0xFF` to wedge the
+  transport and asserts `ELVC_OUTCOME_TIMEOUT` (=2).  Fingerprint
+  `LIBPDX-ELEVATE LE.M2 E2E OK`.  Labels prefixed `e2ew_`.
+
+### LE.M2-004 (#25) — fail-closed audit-first invariant regression witness
+
+- **`tests/elevate_client_audit_first_test.pdx`** (new): forces
+  `elevate_client_journal_req` to refuse via `actor_fp_lo == 0`
+  (`elevate_client_set_target_fp_lo(0)`) and asserts (a) `request_ex_j`
+  returned `ELVJ_ERR_BAD_ACTOR = 0xFFFFEA40`, (b) `ELVJ_ST_BAD_ACTOR == 1`,
+  (c) `ELVC_ST_REQUESTS == 0` — no wire hop occurred, (d)
+  `ELVJ_ST_REQ_WRITES == 0` and `ELVJ_ST_APR_WRITES == 0`.  Fingerprint
+  `LIBPDX-ELEVATE LE.M2 AUDIT-FIRST OK`.  Labels prefixed `eafw_`.
+
+### LE.M6-001 (#33) — signed audit sink to `/system/audit/elevate.log`
+
+- **`src/elevate_client_journal.pdx`**: New opt-in file-sink surface.
+  - `elevate_client_journal_audit_sink_enable / _disable / _is_enabled`
+    toggle the process-global flag.  Sink is **disabled by default** so
+    boots that never enable it retain the pre-1.1.0 link footprint and do
+    not carry the libpdx-audit 0.4.0 dependency into their link.
+  - `elevate_client_journal_audit_sink(seq, kind, actor, b0, b1, b2)`
+    formats a canonical 90-byte record + LF into `_elvj_audit_sink_line`
+    and calls `audit_file_append("/system/audit/elevate.log", 25, buf, 79)`.
+    Line shape (whitespace-delimited, 6 fields as an `awk` reader expects):
+    `<seq:03d>  <kind:1d>  <actor:016x>  <body0:016x>  <body1:016x>  <body2:016x>\n`.
+    `audit_file_append`'s return is deliberately ignored — the in-kernel
+    journal record is the durable ground truth; the file sink is a
+    UX/enumeration convenience per R90-XREPO.011.  Two supporting helpers
+    (`_hex16`, `_dec3`) do the formatting in place with no allocator hop.
+  - The sink is called from every success path in the module:
+    `_journal_req` (kind=1), `_journal_apr` (kind=2), `_journal_op` (kind=3),
+    `_cap_attest` (kind=4), `_journal_revoke_cascade` (kind=5).  Each call
+    is inserted between the `ST_*_WRITES` bump and the seq restore, inside
+    the same aligned window the note-bump already reserved (no additional
+    stack manipulation on the fast/disabled path — just a load + test +
+    ret).
+- **`deps.list`**: `libpdx-audit` version constraint bumped to `>= 0.4.0`;
+  entry documents both the pending audit-trio swap (#38) and the newly
+  required `audit_file_append` for this sink.
+
+### LE.M6-002 (#34) — per-handle last-audit-seq + last-audit-kind attribution
+
+- **`src/elevate_client_journal.pdx`**: `elevate_client_journal_op` now
+  stamps the row's shadow `last_audit_seq` / `last_audit_kind` fields with
+  `(seq, ELVJ_EVT_OP = 3)` after a successful `uej_append` — mirroring the
+  pre-existing `elevate_client_cap_attest` stamping path from LE.M5-001.
+  A stale or out-of-range `row_id` degrades to a silent no-op
+  (`bind_last_audit`'s `ELCC_ERR_BAD_ROW` return is deliberately ignored)
+  since the journal record has already landed and cannot be un-appended.
+- **`src/elevate_client_journal.pdx`**: New
+  `elevate_client_journal_stamp_row(row_id, seq, kind)` — tail-shaped alias
+  over `elevate_client_cap_bind_last_audit` exposed under the journal
+  namespace so a caller composing broker-response + post-mint attribution
+  does not have to import a second module.  Recommended pattern:
+  ```
+  seq = elevate_client_journal_req(...);
+  row = elevate_client_acquire(...);      // mints and stamps APR later
+  elevate_client_journal_stamp_row(row, seq, ELVJ_EVT_REQ);  // retro-stamp REQ
+  ```
+  This gives the "Post-REQ" acceptance criterion an implementable shape
+  even though `_journal_req` cannot itself stamp (the row does not exist
+  yet at REQ time — mint happens after APR).
+- Existing `_get_last_audit_seq` / `_get_last_audit_kind` getters from
+  LE.M5-001 remain the read surface; no signature change.  Attest and OP
+  stamping now both flow through `bind_last_audit`, so an operator's error
+  message can point at the specific audit record explaining a refusal.
+
+### Housekeeping
+
+- **`VERSION`** (new): `1.1.0`.
+- **`.gitignore`** (new): build outputs, editor scratch, local notes.
+- **`manifest.pdxsig`**: version → `1.1.0`, released → `2026-09-13`,
+  wave-summary block added, artifact hashes marked
+  `<populated-at-release-sign-time>` for the release-sign tool to fill in.
+
+### Known deferred paths
+
+- **REQ/APR stamping inside the acquire flow** (LE.M6-002 acceptance
+  criterion "Post-REQ: `get_last_audit_kind == ELVJ_EVT_REQ`"): the retry
+  wrapper `elevate_client_request_ex_r` does not surface the REQ seq to
+  `elevate_client_acquire`, so post-mint auto-stamping of REQ is not wired
+  in this landing.  Callers who need it use
+  `elevate_client_journal_stamp_row` explicitly (recommended pattern
+  above).  Adding a `_ex_r_stamp_ptr` out-arg to the retry wrapper is
+  tracked as a v1.2.0 API-additive follow-up.
+- **`_cap_reap` stamping** (LE.M6-002 acceptance criterion mentions
+  `_cap_reap`): `elevate_client_cap_reap_expired` is itself deferred
+  (referenced in `src/elevate_client_send.pdx` L127); when it lands it will
+  stamp `(seq, ELVJ_EVT_*)` inside its own success loop mirroring the
+  attest / op pattern.
+
+---
+
 ## Unreleased
 
 ### LE.M7-001/002 (#35, #36) — revoke cascade over the child chain + broker-triggered propagation

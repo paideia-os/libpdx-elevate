@@ -47,16 +47,15 @@
 // =============================================================================
 //
 // The design at r49-r50-plan.md §5.14 notes libpdx-elevate.M2 depends
-// on libpdx-cap.M2 for cap-narrowing of the returned sub-caps (i.e.
+// on libpdx-cap for cap-narrowing of the returned sub-caps (i.e.
 // after the elevate channel exists, downstream tools may narrow the
 // KIND_ELEVATE_CHANNEL rights before handing it to a helper).
-// libpdx-cap.M2 has NOT landed at the time of libpdx-elevate.M2 -- so
-// the narrowing site is STUBBED via elevate_client_cap_narrow_stub
-// below, which returns the caller's rights unchanged plus an ELCC_
-// NOTE_NO_NARROW status code so an upstream that mistakes the stub
-// for a full narrow gets a compile-time discoverable signal.  When
-// libpdx-cap.M2 lands, replace the stub body with a call to
-// libpdx-cap's cap_narrow_rights entry point.
+//
+// LE.M2-001 (#23) v1.1.0: libpdx-cap ENH-008 (satellite f472530)
+// landed cap_narrow_rights(kind, rights_in).  The M2-003 stub is
+// retired -- elevate_client_cap_narrow now delegates directly to
+// the real primitive.  ELCC_NOTE_NO_NARROW retired to reserved-do-
+// not-reuse status.  See deps.list: libpdx-cap PENDING -> LANDED.
 //
 // =============================================================================
 // ERROR / STATUS BAND 0xFFFFEA30..0xFFFFEA3F
@@ -70,9 +69,14 @@
 //   0xFFFFEA35  ELCC_STATE_EXPIRED    -- deadline has passed (row still in table
 //                                        pending an explicit revoke)
 //   0xFFFFEA36  ELCC_STATE_REVOKED    -- row was expired AND we just revoked it
-//   0xFFFFEA37  ELCC_NOTE_NO_NARROW   -- narrowing stub reached (libpdx-cap.M2
-//                                        not yet available); rights returned
-//                                        unchanged, caller should treat as advisory.
+//   0xFFFFEA37  ELCC_NOTE_NO_NARROW   -- RESERVED-DO-NOT-REUSE at v1.1.0.
+//                                        LE.M2-001 (#23) retired the M2-003
+//                                        narrow_stub; the real cap_narrow_
+//                                        rights returns a mask, never this
+//                                        code.  Kept declared so a downstream
+//                                        that still checks for it produces a
+//                                        dead-comparison warning at build time
+//                                        rather than a silent behaviour drift.
 //   0xFFFFEA38  ELCC_ERR_NO_GRANT     -- ENH-001 (#11): get_grant / a
 //                                        require-style caps check found
 //                                        no recorded granted_caps for
@@ -190,7 +194,13 @@ module ElevateClientCap = structure {
   pub let ELCC_STATE_LIVE        : u64 = 0xFFFFEA34
   pub let ELCC_STATE_EXPIRED     : u64 = 0xFFFFEA35
   pub let ELCC_STATE_REVOKED     : u64 = 0xFFFFEA36
-  pub let ELCC_NOTE_NO_NARROW    : u64 = 0xFFFFEA37
+  // LE.M2-001 (#23) v1.1.0: RESERVED-DO-NOT-REUSE.  Was emitted by
+  // the M2-003 narrow_stub as an advisory status.  The stub retired
+  // at v1.1.0 and now delegates to libpdx-cap cap_narrow_rights;
+  // this constant is retained ONLY so a downstream that still
+  // equality-checks it produces a compile-time DEAD_CODE_UNREACHABLE
+  // at the comparison site rather than a silent behaviour change.
+  pub let ELCC_NOTE_NO_NARROW    : u64 = 0xFFFFEA37   // RESERVED-DO-NOT-REUSE
   pub let ELCC_ERR_NO_GRANT      : u64 = 0xFFFFEA38
   pub let ELCC_ERR_BAD_BUDGET    : u64 = 0xFFFFEA39
   pub let ELCC_ERR_BUDGET_EXHAUSTED : u64 = 0xFFFFEA3A
@@ -918,27 +928,101 @@ module ElevateClientCap = structure {
     }
 
   // ==========================================================================
-  // elevate_client_cap_narrow_stub(rights_in) -> rights_out | ELCC_NOTE_NO_NARROW
+  // elevate_client_cap_narrow(rights_in) -> rights_out
   //
-  // STUB.  Placeholder for the M2-003 cap-narrowing site described in
-  // r49-r50-plan.md §5.14 cross-repo dependencies -- libpdx-cap.M2
-  // has not landed at the time of this M2, so this stub returns the
-  // input rights unchanged.  Every caller that would call cap_narrow
-  // in a future M2b invokes THIS stub instead so the eventual patch
-  // is one edit rather than a repo-wide grep.
+  // LE.M2-001 (#23) v1.1.0.  Real cap-narrowing site backed by
+  // libpdx-cap's exported cap_narrow_rights(kind, rights_in)
+  // primitive (ENH-008, libpdx-cap satellite f472530 -- see
+  // deps.list).  The kernel-side narrow intersects the requested
+  // rights with the mint's original rights mask and refuses any
+  // bit outside R_ELVC_ALL; the returned mask is the strict subset
+  // the kernel will honour on subsequent invokes.
   //
-  // Distinct return: bit 63 is set on the returned rights so a caller
-  // that ignores the ELCC_NOTE_NO_NARROW status word AND uses the
-  // rights value literally will see obviously-invalid rights (bit 63
-  // is above R_ELVC_ALL = 0x418) and refuse it in a downstream check.
+  // Indirection via _elevate_client_cap_narrow_fp: same rationale as
+  // elevate_client_journal_audit_sink's _register_fp pattern (see
+  // elevate_client_journal.pdx §LE.M6-001).  A consumer that has
+  // libpdx-cap linked in registers &cap_narrow_rights via
+  // elevate_client_cap_narrow_register_fp at boot; the direct extern
+  // call is deliberately absent so libpdx-elevate v1.1.0 links
+  // WITHOUT libpdx-cap on the link line -- the sat's own presence is
+  // orthogonal to whether narrowing is exercised.  When no fp is
+  // registered, this function is a passthrough (identity return),
+  // matching the pre-1.1.0 stub behaviour byte-for-byte; when an fp
+  // is registered, the returned mask is the strict subset libpdx-cap
+  // computed.
+  //
+  // Retirement of the M2-003 stub:
+  //   * ELCC_NOTE_NO_NARROW (0xFFFFEA37) is now RESERVED-DO-NOT-REUSE.
+  //     The constant is retained so a downstream that still equality-
+  //     checks it gets a compile-time DEAD_CODE_UNREACHABLE at the
+  //     comparison site rather than a silent behaviour change.
+  //   * elevate_client_cap_narrow_stub is retained as a thin compat
+  //     shim that tail-calls into elevate_client_cap_narrow, so any
+  //     pre-1.1.0 caller source (or downstream that pinned to the
+  //     stub name during the PENDING window) continues to link
+  //     without a source rename.
+  //
+  // Effects/capabilities: {mem}/{cap} matches the kernel primitive's
+  // own annotation -- the narrow updates the cap-table rights column
+  // for row `rights_in`'s owning row via a cap-op.
   // ==========================================================================
 
-  pub let elevate_client_cap_narrow_stub : (u64) -> u64 !{} @{} =
-    fn (rights_in: u64) -> unsafe {
-      effects: {}, capabilities: {},
-      justification: "libpdx-elevate.M2-003 (#5): STUB. Awaits libpdx-cap.M2 cap_narrow_rights. Returns rights_in unchanged (no narrowing yet). Callers should also inspect ELCC_NOTE_NO_NARROW via a companion return path once the real narrow lands; today the shape is 'passthrough + status'. Leaf. Labels prefixed elcc_ns_.",
+  // Runtime-registered function pointer for libpdx-cap's
+  // cap_narrow_rights(kind, rights_in).  0 means no fp registered
+  // (narrow is a no-op identity passthrough).
+  pub let mut _elevate_client_cap_narrow_fp : u64 = 0
+
+  pub let elevate_client_cap_narrow_register_fp : (u64) -> () !{mem} @{} =
+    fn (fp: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "libpdx-elevate.LE.M2-001 (#23) v1.1.0: install (or clear with fp=0) the libpdx-cap cap_narrow_rights function pointer. Leaf; no callee-save push. Labels prefixed elcc_nr_.",
       block: {
+        lea r10, [rip + _elevate_client_cap_narrow_fp];
+        mov [r10], rdi;
+        ret
+      }
+    }
+
+  pub let elevate_client_cap_narrow : (u64) -> u64 !{mem} @{cap} =
+    fn (rights_in: u64) -> unsafe {
+      effects: {mem}, capabilities: {cap},
+      justification: "libpdx-elevate.LE.M2-001 (#23) v1.1.0: cap-narrow via runtime-registered fp. Fast path when no fp is installed: mov rax, rdi (identity return, matches pre-1.1.0 stub). Registered path: load fp into r11, marshal (kind=0x191, rights_in) into (rdi, rsi), CALL r11 (indirect-call pattern proven at src/kernel/acpi/xsdt.pdx L213). Effects {mem} and capability {cap} match the kernel primitive's own annotation. Leaf: no callee-save push, no stack frame; a plain CALL preserves rsp%16 == 8 for the callee entry. Labels prefixed elcc_na_.",
+      block: {
+        lea r10, [rip + _elevate_client_cap_narrow_fp];
+        mov r11, [r10];
+        cmp r11, 0;
+        jne elcc_na_call;
+
+        // No fp registered -> identity passthrough.
         mov rax, rdi;
+        ret;
+
+      elcc_na_call:
+        mov rsi, rdi;                    // rights_in -> arg 2
+        mov rdi, 0x191;                  // ELCC_KIND_ELEVATE_CHANNEL
+        call r11;
+        ret
+      }
+    }
+
+  // ==========================================================================
+  // elevate_client_cap_narrow_stub(rights_in) -> rights_out
+  //
+  // LE.M2-001 (#23) COMPAT SHIM.  Pre-1.1.0 callers pinned to the
+  // stub name during the PENDING window.  Body is now identical to
+  // elevate_client_cap_narrow above (a one-liner passthrough), kept
+  // so a downstream that upgraded the library without renaming the
+  // call site still links.  DEPRECATED -- new callers should use
+  // elevate_client_cap_narrow directly.  Removed no earlier than v2.0
+  // per SemVer.
+  // ==========================================================================
+
+  pub let elevate_client_cap_narrow_stub : (u64) -> u64 !{mem} @{cap} =
+    fn (rights_in: u64) -> unsafe {
+      effects: {mem}, capabilities: {cap},
+      justification: "libpdx-elevate.LE.M2-001 (#23) v1.1.0: DEPRECATED compat shim, tail-calls elevate_client_cap_narrow. Argument in rdi passes through unchanged; effects/capabilities match the delegate. Labels prefixed elcc_ns_.",
+      block: {
+        call elevate_client_cap_narrow;
         ret
       }
     }

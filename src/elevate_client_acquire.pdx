@@ -78,7 +78,7 @@
 // The mint's own `rights` argument (the elevate channel's OWN rights,
 // distinct from target_cap_rights) is NOT read from this buffer: it is
 // fixed at ELCC_RIGHTS_ALL (elevate_client_cap.pdx) because narrowing
-// is stubbed until libpdx-cap.M2 lands (elevate_client_cap_narrow_stub
+// is available since LE.M2-001 (#23) via elevate_client_cap_narrow (was elevate_client_cap_narrow_stub
 // is a passthrough today) -- there is no partial-rights value this
 // composed flow could meaningfully request yet.
 //

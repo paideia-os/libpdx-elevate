@@ -1,0 +1,194 @@
+// tests/elevate_client_audit_first_test.pdx -- libpdx-elevate.LE.M2-004
+// (paideia-os/libpdx-elevate#25) v1.1.0
+//
+// Fail-closed audit-first invariant regression witness.
+//
+// =============================================================================
+// SCOPE
+// =============================================================================
+//
+// The library documents (elevate_client_journal.pdx header, "PER-OP
+// CONSENT NOTE") the audit-first D3 discipline: a REQ-journal failure
+// must abort the elevate flow BEFORE the wire hop -- no operation
+// without an audit record.  No existing test enforces this
+// invariant; a refactor could silently reorder journal and wire hops
+// and leave successful elevate operations with no preceding audit
+// record.  This witness catches that regression.
+//
+// Failure induction path (of the two documented in the issue): force
+// elevate_client_journal_req to refuse via actor_fp_lo == 0.  The
+// process-global actor slot is set to 0 via elevate_client_set_
+// target_fp_lo(0); the flow then hits journal_req's BAD_ACTOR gate
+// (elcj_jr_bad_actor -> ELVJ_ERR_BAD_ACTOR = 0xFFFFEA40) as its
+// first refusal, aborts before elevate_client_request_ex is called,
+// and no wire byte is emitted.
+//
+// The wedged-endpoint alternative in the issue (making uej_append
+// itself refuse) is deferred: it needs a kernel-side test hook to
+// simulate a journal-overflow condition, which is not yet exposed
+// to the userspace test harness.  The actor==0 path exercises the
+// same invariant surface (audit-first abort) and is fully
+// deterministic without a hook.
+//
+// Stages:
+//
+//   1. reset -- cap shadow state + journal stats + client stats
+//      scrubbed to zero.  Baseline: ELVJ_ST_BAD_ACTOR == 0 and
+//      ELVC_ST_REQUESTS == 0.
+//
+//   2. Force fail: set target_fp_lo = 0.  Call
+//      elevate_client_request_ex_j(caps=1, dur=0, req_buf=<scratch>,
+//      reply_ep_id=0, reply_buf=<scratch>, timeout_ns=1) and assert
+//      rax == 0xFFFFEA40 (ELVJ_ERR_BAD_ACTOR).
+//
+//   3. Assert the audit-first invariant held:
+//      * ELVJ_ST_BAD_ACTOR == 1 (journal_req's refusal counted).
+//      * ELVC_ST_REQUESTS == 0 (elevate_client_request_ex never ran,
+//        so its request-attempt bump did not fire).
+//      * ELVJ_ST_REQ_WRITES == 0 (no successful REQ landed).
+//      * ELVJ_ST_APR_WRITES == 0 (no successful APR landed).
+//
+// If any of the four counter-check assertions fires, the witness
+// reports the failing stage id via klog_s1_d1.
+//
+// =============================================================================
+// FINGERPRINT: LIBPDX-ELEVATE LE.M2 AUDIT-FIRST OK
+// =============================================================================
+//
+// Same fail-branch idiom as tests/elevate_client_attest_test.pdx --
+// stage id stashed in memory, r10 preserved across the failing
+// comparison for value reporting.  Labels prefixed eafw_ (audit-
+// first witness) -- disjoint from every other elc*_ / ecc*_ / ecp*_
+// / ecq*_ / ecb*_ / em3w_ / eatw_ / eaqw_ / e2ew_ prefix in this
+// library.
+
+module ElevateClientAuditFirstTest = structure {
+
+  pub let mut _eafw_stage : u64 = 0
+
+  pub let eafw_ok   : [u8; 37] = "LIBPDX-ELEVATE LE.M2 AUDIT-FIRST OK\0"
+  pub let eafw_fail : [u8; 39] = "LIBPDX-ELEVATE LE.M2 AUDIT-FIRST FAIL\0"
+
+  // Scratch req_buf and reply_buf.  Their contents never matter --
+  // request_ex_j returns before either is read, since the BAD_ACTOR
+  // gate fires before the wire hop.  32 bytes each = one cache line
+  // sizing plus header, matching the ElevateChannel wire spec.
+  pub let mut _eafw_req_scratch   : [u64; 4] = uninit @align(64)
+  pub let mut _eafw_reply_scratch : [u64; 4] = uninit @align(64)
+
+  pub let elevate_client_audit_first_witness : () -> u64 !{sysreg, mem} @{boot, cap} =
+    fn () -> unsafe {
+      effects: {sysreg, mem}, capabilities: {boot, cap},
+      justification: "libpdx-elevate.LE.M2-004 (#25) v1.1.0: fail-closed audit-first regression witness. Every stage reloads its rdi/rsi/rdx arguments as fresh immediates or pointers; the only value that must survive across a CALL is the compared rax, which is followed by an immediate cmp+jne, so no callee-save push is required for data. `sub rsp, 24` provides alignment (entry rsp%16==8 -> (8-24) mod 16 == 0) and matches the two-push-plus-pad shape used elsewhere in this library. capabilities {boot, cap} propagate from klog_s1/klog_s1_d1 ({boot}) and from elevate_client_request_ex_j ({boot}); {cap} is present because a hypothetical future stage may exercise elevate_client_acquire, but the current three stages need only {boot}. The BAD_ACTOR gate (elevate_client_journal_req -> elcj_jr_bad_actor at 0xFFFFEA40) fires before the wire hop, so ELVC_ST_REQUESTS stays at 0 -- exactly the invariant this witness enforces. Labels prefixed eafw_ -- disjoint from every other prefix in this library.",
+      block: {
+        sub rsp, 24;                     // alignment only
+
+        // ------------------------------------------------------------
+        // Stage 1: reset. Baseline all counters at zero.
+        // ------------------------------------------------------------
+        mov rax, 1;
+        lea rcx, [rip + _eafw_stage];
+        mov [rcx], rax;
+
+        call elevate_client_stats_reset;
+        call elevate_client_journal_reset;
+        call elevate_client_cap_reset;
+
+        mov rdi, 4;                      // ELVJ_ST_BAD_ACTOR
+        call elevate_client_journal_stat;
+        cmp rax, 0;
+        jne eafw_fail_stage;
+
+        mov rdi, 1;                      // ELVC_ST_REQUESTS
+        call elevate_client_stat;
+        cmp rax, 0;
+        jne eafw_fail_stage;
+
+        // ------------------------------------------------------------
+        // Stage 2: force actor==0 and call request_ex_j.  Expect
+        // ELVJ_ERR_BAD_ACTOR (0xFFFFEA40).
+        // ------------------------------------------------------------
+        mov rax, 2;
+        lea rcx, [rip + _eafw_stage];
+        mov [rcx], rax;
+
+        xor rdi, rdi;                    // target_fp_lo = 0
+        call elevate_client_set_target_fp_lo;
+
+        mov rdi, 1;                      // caps = 1
+        xor rsi, rsi;                    // dur = 0
+        lea rdx, [rip + _eafw_req_scratch];
+        xor rcx, rcx;                    // reply_ep_id = 0
+        lea r8,  [rip + _eafw_reply_scratch];
+        mov r9,  1;                      // timeout_ns = 1
+        call elevate_client_request_ex_j;
+
+        mov r10, 0xFFFFEA40;             // ELVJ_ERR_BAD_ACTOR
+        cmp rax, r10;
+        jne eafw_fail_stage;
+
+        // ------------------------------------------------------------
+        // Stage 3: audit-first invariant assertions.
+        // ------------------------------------------------------------
+        mov rax, 3;
+        lea rcx, [rip + _eafw_stage];
+        mov [rcx], rax;
+
+        // ELVJ_ST_BAD_ACTOR == 1 (journal_req's refusal counted).
+        mov rdi, 4;                      // ELVJ_ST_BAD_ACTOR
+        call elevate_client_journal_stat;
+        cmp rax, 1;
+        jne eafw_fail_stage;
+
+        // ELVC_ST_REQUESTS == 0 (elevate_client_request_ex never ran).
+        mov rdi, 1;                      // ELVC_ST_REQUESTS
+        call elevate_client_stat;
+        cmp rax, 0;
+        jne eafw_fail_stage;
+
+        // ELVJ_ST_REQ_WRITES == 0 (no successful REQ landed).
+        mov rdi, 0;                      // ELVJ_ST_REQ_WRITES
+        call elevate_client_journal_stat;
+        cmp rax, 0;
+        jne eafw_fail_stage;
+
+        // ELVJ_ST_APR_WRITES == 0 (no successful APR landed).
+        mov rdi, 1;                      // ELVJ_ST_APR_WRITES
+        call elevate_client_journal_stat;
+        cmp rax, 0;
+        jne eafw_fail_stage;
+
+        // ------------------------------------------------------------
+        // Success.
+        // ------------------------------------------------------------
+        mov rdi, 3;                      // KLOG_LEVEL_INFO
+        lea rsi, [rip + SUBSYS_BOOT];
+        lea rdx, [rip + eafw_ok];
+        call klog_s1;
+
+        call elevate_client_stats_reset;
+        call elevate_client_journal_reset;
+        call elevate_client_cap_reset;
+        xor rax, rax;
+        jmp eafw_out;
+
+      eafw_fail_stage:
+        lea rax, [rip + _eafw_stage];
+        mov r8, [rax];                   // value1 -- failing stage id
+        mov rdi, 1;                      // KLOG_LEVEL_ERROR
+        lea rsi, [rip + SUBSYS_BOOT];
+        lea rdx, [rip + eafw_fail];
+        lea rcx, [rip + k_line];         // key1 = "line"
+        call klog_s1_d1;
+
+        call elevate_client_stats_reset;
+        call elevate_client_journal_reset;
+        call elevate_client_cap_reset;
+        mov rax, 1;
+
+      eafw_out:
+        add rsp, 24;
+        ret
+      }
+    }
+}

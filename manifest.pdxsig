@@ -1,4 +1,4 @@
-# manifest.pdxsig — libpdx-elevate v1.0.0
+# manifest.pdxsig — libpdx-elevate v1.1.0
 #
 # Dual-signed release manifest per D4 (design/tooling/plan.md §6).  Two
 # ML-DSA-65 signatures cover the manifest body: (a) the author key of the
@@ -19,12 +19,20 @@
 schema-version        = 1
 tool-name             = libpdx-elevate
 tool-kind             = shared-library
-version               = 1.0.0
-released              = 2026-08-22
+version               = 1.1.0
+released              = 2026-09-13
 source-repo           = https://github.com/paideia-os/libpdx-elevate
-source-commit         = 796fe888cd384dfefc3d088652c1b02d3538f186
-source-tree-hash-sha256 = 1e53491dd382d66e9817b2956074a5150ffd52b5f066b750efbcc9253add6e6b
+source-commit         = <populated-at-release-sign-time>
+source-tree-hash-sha256 = <populated-at-release-sign-time>
 license               = MIT
+
+# v1.1.0 landing: Wave J close-out for the paideia-os/libpdx-elevate
+# LE.M2 / LE.M6 backlog.
+#   - LE.M2-001 (#23)  cap_narrow_rights swap (libpdx-cap PENDING -> LANDED)
+#   - LE.M2-003 (#24)  end-to-end broker witness (tests/elevate_client_e2e_test.pdx)
+#   - LE.M2-004 (#25)  audit-first regression witness (tests/elevate_client_audit_first_test.pdx)
+#   - LE.M6-001 (#33)  signed audit sink to /system/audit/elevate.log (opt-in)
+#   - LE.M6-002 (#34)  per-handle last_audit_seq/kind attribution (op stamping + journal_stamp_row)
 
 [artifacts]
 # Enumerated .pdx sources, hashed individually.  A future paideia-as
@@ -38,8 +46,10 @@ src/elevate_client_policy.pdx    = sha256:399db1eb2a422b3f4bc234ad6f8f88eb884f25
 src/elevate_client_retry.pdx     = sha256:e65923907c9c15459fff49bbf20aa37d9aaafefa49de5dc7be5be7a57f1c272e
 src/elevate_client_send.pdx      = sha256:4dbd04458f653ff88dcb23b0dd2cd4c54de85d4ca01fb99336c8c52c859299ef
 src/elevate_request.pdx          = sha256:2b315119c9dce6b66a8d52ff64b5a0fb012332727b394972aad65f74a2c743a3
-tests/elevate_client_cap_test.pdx    = sha256:0997a61c39763466e459946be8a0ef89ee0f8d783df3e31eae96935847f2b1a2
-tests/elevate_client_policy_test.pdx = sha256:9754c2ad013ec29edc3d33e005a328b99c79c2fa5b07e298c0e27b33aaccec4d
+tests/elevate_client_cap_test.pdx    = sha256:<populated-at-release-sign-time>
+tests/elevate_client_policy_test.pdx = sha256:<populated-at-release-sign-time>
+tests/elevate_client_audit_first_test.pdx = sha256:<populated-at-release-sign-time>
+tests/elevate_client_e2e_test.pdx    = sha256:<populated-at-release-sign-time>
 
 [cap-manifest]
 # Hash over caps.decl.  The raw-file hash below is authoritative for

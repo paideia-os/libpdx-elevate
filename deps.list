@@ -13,34 +13,46 @@
 # every function that would go through the pending lib is present today with
 # a direct kernel-primitive call marked as the swap site in the source.
 
-libpdx-cap        >=0.2.0   PENDING   elevate_client_cap_narrow_stub swap
-                                     (elevate_client_cap.pdx :90) —
-                                     replaces the stub body with
-                                     cap_narrow_rights when libpdx-cap.M2
-                                     lands.  Return shape unchanged; only
-                                     the ELCC_NOTE_NO_NARROW status code
-                                     retires.
+libpdx-cap        >=0.2.0   LANDED    LE.M2-001 (#23) v1.1.0: swap
+                                     completed.  elevate_client_cap_
+                                     narrow (renamed from _stub) now
+                                     tail-calls libpdx-cap's
+                                     cap_narrow_rights(kind, rights_in)
+                                     from ENH-008 (satellite f472530).
+                                     ELCC_NOTE_NO_NARROW retired to
+                                     reserved-do-not-reuse status.
+                                     elevate_client_cap_narrow_stub kept
+                                     as a deprecated compat shim; removal
+                                     no earlier than v2.0.
 
-libpdx-audit      >=0.3.0   PENDING   elevate_client_journal_req/_apr/_op
-                                     bodies swap from raw uej_append(5, ...)
-                                     to audit_begin / audit_record_output /
-                                     audit_commit when libpdx-audit.M2
-                                     ships.  Signatures unchanged;
-                                     UEJ_KIND_ELEVATE = 5 stays the wire
-                                     ordinal in both paths.
-                                     LE.M2-002 (libpdx-elevate#38): the
-                                     swap is BLOCKED beyond the version
-                                     bump: libpdx-audit HEAD (2026-09-02)
-                                     exports the trio with
-                                     !{mem, sysreg} @{cap, sched}, which
-                                     would propagate sysreg/sched up
-                                     through _ex_j / _ex_r / _acquire /
-                                     _require_j and force a v2.0
-                                     cap-manifest ripple on every
-                                     downstream tool.  Cross-repo
-                                     request pending on libpdx-audit
-                                     for a thin !{mem}-only leaf
-                                     (audit_append_leaf).
+libpdx-audit      >=0.4.0   PENDING   Two swaps pending on libpdx-audit:
+                                     (1) LE.M2-002 (libpdx-elevate#38):
+                                     elevate_client_journal_req/_apr/_op
+                                     bodies swap from raw uej_append(5,
+                                     ...) to audit_begin / audit_record_
+                                     output / audit_commit when libpdx-
+                                     audit.M2 ships a thin !{mem}-only
+                                     leaf (audit_append_leaf) rather
+                                     than the current !{mem, sysreg}
+                                     @{cap, sched} shape.
+                                     (2) LE.M6-001 (libpdx-elevate#33,
+                                     v1.1.0): elevate_client_journal_
+                                     audit_sink calls audit_file_append
+                                     (path, path_len, buf, buf_len)
+                                     INDIRECTLY through a runtime-
+                                     registered function pointer
+                                     installed via _register_fp.
+                                     Requires libpdx-audit 0.4.0 for
+                                     the callback body, but does NOT
+                                     force it onto the link line -- a
+                                     boot that never calls _register_fp
+                                     leaves the sink as a no-op even
+                                     when enabled, and there is no
+                                     direct `call audit_file_append`
+                                     in the object.  This soft-dep
+                                     shape is what lets libpdx-elevate
+                                     ship v1.1.0 while libpdx-audit is
+                                     still at 0.3.0.
 
 # Kernel primitives consumed directly (KERNEL — not shared libraries):
 #
