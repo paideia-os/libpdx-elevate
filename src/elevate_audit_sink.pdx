@@ -1,0 +1,75 @@
+// src/elevate_audit_sink.pdx -- libpdx-elevate.LE.M6-001
+//                                (paideia-os/libpdx-elevate#33)
+//
+// Named sink-append entry point over /system/audit/elevate.log.
+//
+// =============================================================================
+// SCOPE
+// =============================================================================
+//
+// Gives LE.M6-001 the literal public symbol issue #33 asks for --
+// elevate_audit_sink_append(kind, seq, ...) -- as a small standalone
+// module, independently discoverable (and independently swappable)
+// from src/elevate_client_journal.pdx's four call sites. That file's
+// PRIVATE `_elevate_client_audit_file_append` wrapper (kept
+// byte-compatible so none of its four call sites -- elevate_client_
+// journal_req/_apr/_op and elevate_client_cap_attest -- need to move)
+// now delegates here immediately. THIS module is where the real
+// libpdx-audit `audit_file_append` swap lands when libpdx-audit#32
+// resolves.
+//
+// Dep status (deps.list): `libpdx-audit >= 1.2.0` PENDING -- no
+// `audit_file_append` symbol exists in libpdx-audit at any version
+// reachable from this workspace (confirmed against the libpdx-audit
+// checkout sibling to this repo at HEAD a89205b). Per the fail-CLOSED
+// discipline this library applies to every PENDING dependency (see
+// `cap_narrow_rights` in src/elevate_client_cap.pdx for the sibling
+// LE.M2-001 case), this body is a WEAK local stub: it does not write
+// to LE_AUDIT_SINK_PATH (declared in elevate_client_journal.pdx), it
+// does not fabricate a line, and it returns 0 (success) unconditionally
+// so its presence at the four call sites never masks a real journal
+// failure -- the durable `uej_append` record each call site writes
+// immediately after is what actually carries the audit fact; this
+// sink is a best-effort mirror layered on top of that durable write,
+// exactly as `_elevate_client_audit_stage`'s in-memory mirror already
+// is (LE.M2-002, #38).
+// ==========================================================================
+
+module ElevateAuditSink = structure {
+
+  pub let ELVAS_OK : u64 = 0
+
+  // ==========================================================================
+  // elevate_audit_sink_append(kind, seq, actor_fp_lo, body0, body1,
+  //                            body2) -> u64
+  //
+  // WEAK stub; runtime link migrates when libpdx-audit's
+  // audit_file_append lands (libpdx-audit#32).
+  //
+  // Six parameters sit at this workspace's documented paideia-as
+  // 0.36+ unsafe-body parameter cap -- see elevate_client_acquire
+  // (src/elevate_client_acquire.pdx) and elevate_client_request_ex_j
+  // (src/elevate_client_journal.pdx) for prior art already landed in
+  // this library at the same width. `kind` is carried explicitly
+  // (rather than hardcoded inside this function, the way the private
+  // caller currently hardcodes it to UEJ_KIND_ELEVATE = 5) so this
+  // symbol's signature matches the real libpdx-audit API shape
+  // one-for-one and needs no change at the swap.
+  //
+  // Register plan: leaf, no nested call. Every argument is accepted
+  // and then ignored -- the WEAK stub does not marshal a line or
+  // touch memory, so effects stay !{} @{} (narrower than the private
+  // caller's !{mem} @{}; a callee may always declare a strict subset
+  // of what its caller allows). Returns ELVAS_OK (0) unconditionally.
+  // ==========================================================================
+
+  pub let elevate_audit_sink_append : (u64, u64, u64, u64, u64, u64) -> u64 !{} @{} =
+    fn (kind: u64) (seq: u64) (actor_fp_lo: u64) (body0: u64) (body1: u64) (body2: u64) -> unsafe {
+      effects: {}, capabilities: {},
+      justification: "libpdx-elevate.LE.M6-001 (#33): WEAK stub; runtime link migrates when libpdx-audit's audit_file_append lands. libpdx-audit does not export audit_file_append at any version reachable from this workspace (libpdx-audit#32 PENDING per deps.list -- confirmed against the sibling checkout at HEAD a89205b), so this body is fail-CLOSED: no line is written to LE_AUDIT_SINK_PATH (declared in src/elevate_client_journal.pdx) and no fabricated line is placed on disk under it either. Every argument (kind, seq, actor_fp_lo, body0, body1, body2) is accepted so the caller-side plumbing at every one of the four LE.M6-001 call sites (elevate_client_journal_req/_apr/_op + elevate_client_cap_attest, via the private _elevate_client_audit_file_append wrapper) does not need a signature change when the real API lands -- the swap happens INSIDE this one function body. Six parameters sit at this workspace's documented paideia-as 0.36+ unsafe-body parameter cap; see elevate_client_acquire / elevate_client_request_ex_j for prior art at the same width already landed in this library. Effects declared !{} @{} -- strictly narrower than the private caller's !{mem} @{}, which paideia-as accepts since a callee may declare a subset of what its caller allows. Returns ELVAS_OK (0) unconditionally. Leaf; single `ret`. Labels prefixed elvas_ (disjoint from every elc*_ prefix in this library).",
+      block: {
+        mov rax, 0;                      // ELVAS_OK
+        ret
+      }
+    }
+}

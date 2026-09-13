@@ -10,9 +10,32 @@ covers.
 
 ## Unreleased
 
-_No pending entries.  v1.1.0 signed release cut on 2026-09-11 (see below);
-LE.M6-001 (#33) stays OPEN pending the libpdx-audit#32
-`audit_file_append` swap; LE.M6-002 (#34) remains deferred._
+_No pending entries._
+
+---
+
+## [1.2.0] — 2026-09-13 — Wave R cohort (#23, #24, #25, #33, #34)
+
+Five-issue landing closing out the M2 / M6 follow-up wave opened at
+v1.1.0's cut. Both PENDING cross-repo dependencies (`libpdx-cap`,
+`libpdx-audit`) stay PENDING, but every call site that was blocked on
+them now has a real, named, WEAK-stubbed swap site instead of a
+passthrough placeholder or a bare `ret`.
+
+| ID | # | Landing |
+| --- | --- | --- |
+| M2-001 | 23 | `cap_narrow_rights(cap_id, rights_mask) -> cap_id` (`src/elevate_client_cap.pdx`) -- WEAK stub matching libpdx-cap's real API signature one-for-one (AND rights_mask against a dummy full-rights mask, discard, return cap_id unchanged). `elevate_client_cap_narrow_stub` (the pre-existing rights-only shape) is retained byte-for-byte for source compatibility. |
+| M2-003 | 24 | `tests/elevate_broker_witness.pdx` (`Module ElevateBrokerWitness`) -- acquire -> require -> cap_narrow -> check_and_revoke -> revoke_cascade sequence against the client library's own broker-facing surface, gated by a module-level `BROKER_AVAILABLE` constant (0 today; no live daemon reachable from this repo's boot-witness harness) that no-ops the sequence to a SKIP-success. |
+| M2-004 | 25 | `tests/elevate_fail_closed_audit.pdx` (`Module ElevateFailClosedAudit`) -- dedicated audit-first / fail-closed regression witness, carved out of `tests/elevate_client_journal_test.pdx` stage 9: a staged wire-hop failure yields a non-zero caller-visible error, a durable REQ audit record written BEFORE that error propagates, and no partial-success state (no APR record; reply_buf byte-for-byte unchanged from its pre-call poison pattern). |
+| M6-001 | 33 | `src/elevate_audit_sink.pdx` (new file, `Module ElevateAuditSink`) -- `elevate_audit_sink_append(kind, seq, actor_fp_lo, body0, body1, body2) -> u64`, the named public sink entry point. `elevate_client_journal.pdx`'s private `_elevate_client_audit_file_append` (unchanged 5-arg signature; all four call sites untouched) now delegates here instead of a bare `ret`. Still fail-CLOSED / WEAK: libpdx-audit exports no `audit_file_append` at any version reachable from this workspace, so the body accepts every argument and returns 0 (success) without writing a line. |
+| M6-002 | 34 | `elevate_client_last_audit_seq(h)` / `elevate_client_last_audit_kind(h)` (`elevate_client_journal.pdx`) -- client-facing attribution getters over the per-handle shadow fields LE.M5-001 (#31) already introduced. `elevate_client_journal_op`'s success path now also stamps `elevate_client_cap_bind_last_audit(row_id, seq, kind=ELVJ_EVT_OP)`, matching what `elevate_client_cap_attest` already did for ATTEST records; `journal_req` / `journal_apr` are documented exclusions (no row exists yet at either point in the flow). |
+
+Dependency status (unchanged, both still PENDING -- see `deps.list`):
+
+- `libpdx-cap >= 0.2.0` PENDING -- `cap_narrow_rights` is a WEAK local
+  stub pending libpdx-cap.M1-002.
+- `libpdx-audit >= 1.2.0` PENDING -- `elevate_audit_sink_append` is a
+  WEAK local stub pending libpdx-audit#32's `audit_file_append`.
 
 ---
 

@@ -1,0 +1,233 @@
+// tests/elevate_fail_closed_audit.pdx -- libpdx-elevate.LE.M2-004
+//                                        (paideia-os/libpdx-elevate#25)
+//
+// Fail-closed audit-first invariant regression witness.
+//
+// =============================================================================
+// SCOPE
+// =============================================================================
+//
+// Formalises, as a dedicated `tests/`-tree witness, the audit-first
+// discipline that src/elevate_client_journal.pdx's
+// elevate_client_request_ex_j_ctx already documents (see that
+// function's header: "Audit-first D3 discipline is preserved
+// verbatim -- journal_req failure aborts before the wire hop;
+// APR-journal failure after a successful elevate returns
+// ELVJ_ERR_APR_JOURNAL_FAIL") and that tests/elevate_client_
+// journal_test.pdx stage 9 already exercises in passing. Issue #25
+// (LE.M2-004) asks for a STANDALONE regression witness -- carved out
+// of journal_test's broader suite -- so a future refactor of that
+// file cannot silently drop coverage of this invariant.
+//
+// A broker call staged to fail (no broker registered under the
+// boot-time lookup name in this isolated-unit-test environment --
+// the same deterministic ELVC_ERR_LOOKUP_FAIL / _SEND_FAIL /
+// _TIMEOUT bucket tests/elevate_client_acquire_test.pdx stage 8 and
+// tests/elevate_client_journal_test.pdx stage 9 both rely on) must
+// leave:
+//
+//   (a) a NON-ZERO error code visible to the caller --
+//       elevate_client_request_ex_j's return is always drawn from the
+//       ELVC_ERR_* / ELVR_ERR_* taxonomy on any refusal path, and
+//       every code in that taxonomy is >= 0xFFFFEA00 (never 0 --
+//       0 is reserved for ELVC_OK), so a plain `rax != 0` check is
+//       load-bearing here (unlike a HANDLE-shaped return such as
+//       elevate_client_acquire's row_id, which legitimately CAN be
+//       0, an error-code-shaped return never is).
+//   (b) an audit record already DURABLE before that error propagates
+//       -- ELVJ_ST_REQ_WRITES bumped to 1. elevate_client_journal_req
+//       runs at step 2 of elevate_client_request_ex_j_ctx, strictly
+//       before the step-3 wire hop that fails.
+//   (c) no state visible to the caller that would suggest a PARTIAL
+//       success:
+//         * ELVJ_ST_APR_WRITES stays 0 -- journal_apr is step 4 of
+//           request_ex_j_ctx, unreachable once step 3 returns
+//           non-zero (the `jne elcj_xc_out` right after the wire-hop
+//           CALL skips straight past it).
+//         * the caller-owned reply_buf is byte-for-byte unchanged
+//           from a poison pattern this witness pre-fills it with --
+//           nothing populates granted_caps / expire_ns on the
+//           failure path, so a caller that (incorrectly) read
+//           reply_buf without checking the return code would see
+//           the poison, not a plausible-looking partial grant.
+//
+// =============================================================================
+// STAGES
+// =============================================================================
+//
+//   1. Reset (cap shadow + journal stats + retry stats) and set
+//      actor_fp_lo = 0xFACE via elevate_client_set_target_fp_lo so
+//      the journal_req call inside request_ex_j survives the actor
+//      gate (a 0 actor would short-circuit to ELVJ_ERR_BAD_ACTOR
+//      before ever reaching the wire hop this witness is about).
+//   2. Poison-fill the 32-byte reply_buf scratch with
+//      0x4141414141414141 at all four qwords.
+//   3. elevate_client_request_ex_j(caps=0x03, dur=1s, req_buf,
+//      reply_ep_id=1, reply_buf, timeout_ns=1) -- a 1ns timeout keeps
+//      runtime bounded regardless of which failure mode fires first
+//      (LOOKUP_FAIL / SEND_FAIL / TIMEOUT are all "the wire hop
+//      failed" as far as this witness is concerned).
+//      Assert AC-a: rax != 0.
+//   4. AC-c (reply_buf): every qword of reply_buf still reads the
+//      0x4141... poison pattern.
+//   5. AC-b (audit-first): ELVJ_ST_REQ_WRITES == 1.
+//   6. AC-c (no partial success, continued): ELVJ_ST_APR_WRITES == 0.
+//
+// =============================================================================
+// FINGERPRINT: LIBPDX-ELEVATE LE.M2-004 FAIL-CLOSED OK
+// =============================================================================
+//
+// Labels prefixed efaw_ (elevate fail-closed audit witness -- disjoint
+// from every other elc*_ / ec*_ prefix in this library).
+
+module ElevateFailClosedAudit = structure {
+
+  pub let mut _efaw_stage : u64 = 0
+
+  // 32-byte REQ scratch (contents not load-bearing; only the
+  // non-null address is) + 32-byte reply-frame scratch this witness
+  // poisons and re-reads after the failing call.
+  pub let mut _efaw_req_buf   : [u64; 4] = uninit @align(32)
+  pub let mut _efaw_reply_buf : [u64; 4] = uninit @align(32)
+
+  // Size = byte length of the literal INCLUDING the trailing NUL.
+  // "LIBPDX-ELEVATE LE.M2-004 FAIL-CLOSED OK\0"   -> 40 bytes
+  // "LIBPDX-ELEVATE LE.M2-004 FAIL-CLOSED FAIL\0" -> 42 bytes
+  pub let efaw_ok   : [u8; 40] = "LIBPDX-ELEVATE LE.M2-004 FAIL-CLOSED OK\0"
+  pub let efaw_fail : [u8; 42] = "LIBPDX-ELEVATE LE.M2-004 FAIL-CLOSED FAIL\0"
+
+  // ==========================================================================
+  // elevate_fail_closed_audit_witness() -- LE.M2-004 (#25)
+  // ==========================================================================
+
+  pub let elevate_fail_closed_audit_witness : () -> u64 !{sysreg, mem} @{boot} =
+    fn () -> unsafe {
+      effects: {sysreg, mem}, capabilities: {boot},
+      justification: "libpdx-elevate.LE.M2-004 (#25): dedicated regression witness for the audit-first / fail-closed invariant elevate_client_request_ex_j_ctx documents. Every stage reloads its rdi/rsi/rdx/r8/r9 arguments as fresh immediates or lea's; the stage id is recorded to memory (_efaw_stage) for the fail path so no live value spans a nested CALL. A bare `sub rsp, 24` reserves the same byte count the two-push-plus-pad idiom elsewhere in this library uses; entry rsp%16==8 -> (8-24) mod 16 == 0 so every nested call (elevate_client_cap_reset, elevate_client_journal_reset, elevate_client_retry_reset, elevate_client_set_target_fp_lo, elevate_client_request_ex_j, elevate_client_journal_stat, klog_s1, klog_s1_d1) sees aligned rsp. capabilities {boot} propagate from elevate_client_request_ex_j (which pulls it from elevate_client_recv_reply's hpet_now_ns chain) and from klog_s1 / klog_s1_d1; every other call in this witness declares capabilities {}. Poison value 0x4141414141414141 is staged in r10 before both the pre-call fill and the post-call re-read so the exact same bit pattern is compared, not re-derived; per this library's `cmp reg,[mem]` prohibition, each reply_buf qword is loaded into rax before the compare against r10 rather than compared directly against memory. AC-a's `cmp rax, 0` is a plain non-zero-error check because request_ex_j's return is an ELVC_ERR_*-shaped code (always >= 0xFFFFEA00 on any refusal, never 0) -- unlike a HANDLE-shaped return such as elevate_client_acquire's row_id, which legitimately can be 0. Labels prefixed efaw_.",
+      block: {
+        sub rsp, 24;                     // alignment only -- no live data spans a CALL
+
+        // ------------------------------------------------------------
+        // Stage 1: reset + set actor_fp_lo.
+        // ------------------------------------------------------------
+        mov rax, 1;
+        lea rcx, [rip + _efaw_stage];
+        mov [rcx], rax;
+        call elevate_client_cap_reset;
+        call elevate_client_journal_reset;
+        call elevate_client_retry_reset;
+        mov rdi, 0xFACE;                 // actor_fp_lo
+        call elevate_client_set_target_fp_lo;
+
+        // ------------------------------------------------------------
+        // Stage 2: poison-fill reply_buf (4 qwords).
+        // ------------------------------------------------------------
+        mov rax, 2;
+        lea rcx, [rip + _efaw_stage];
+        mov [rcx], rax;
+
+        mov r10, 0x4141414141414141;
+        lea r11, [rip + _efaw_reply_buf];
+        mov [r11 + 0],  r10;
+        mov [r11 + 8],  r10;
+        mov [r11 + 16], r10;
+        mov [r11 + 24], r10;
+
+        // ------------------------------------------------------------
+        // Stage 3: request_ex_j with a wire hop staged to fail (no
+        // broker registered in this test environment). AC-a: the
+        // returned error code is non-zero.
+        // ------------------------------------------------------------
+        mov rax, 3;
+        lea rcx, [rip + _efaw_stage];
+        mov [rcx], rax;
+
+        mov rdi, 0x03;                   // caps
+        mov rsi, 1000000000;             // dur = 1s
+        lea rdx, [rip + _efaw_req_buf];  // req_buf
+        mov rcx, 1;                      // reply_ep_id
+        lea r8,  [rip + _efaw_reply_buf];// reply_buf
+        mov r9,  1;                      // timeout_ns = 1 (bounded runtime)
+        call elevate_client_request_ex_j;
+        cmp rax, 0;                      // AC-a: non-zero error code
+        je  efaw_fail_stage;
+
+        // ------------------------------------------------------------
+        // Stage 4: AC-c -- reply_buf untouched (poison intact).
+        // ------------------------------------------------------------
+        mov rax, 4;
+        lea rcx, [rip + _efaw_stage];
+        mov [rcx], rax;
+
+        mov r10, 0x4141414141414141;
+        lea r11, [rip + _efaw_reply_buf];
+        mov rax, [r11 + 0];
+        cmp rax, r10;
+        jne efaw_fail_stage;
+        mov rax, [r11 + 8];
+        cmp rax, r10;
+        jne efaw_fail_stage;
+        mov rax, [r11 + 16];
+        cmp rax, r10;
+        jne efaw_fail_stage;
+        mov rax, [r11 + 24];
+        cmp rax, r10;
+        jne efaw_fail_stage;
+
+        // ------------------------------------------------------------
+        // Stage 5: AC-b -- audit-first (REQ record durable).
+        // ------------------------------------------------------------
+        mov rax, 5;
+        lea rcx, [rip + _efaw_stage];
+        mov [rcx], rax;
+
+        mov rdi, 0;                      // ELVJ_ST_REQ_WRITES
+        call elevate_client_journal_stat;
+        cmp rax, 1;
+        jne efaw_fail_stage;
+
+        // ------------------------------------------------------------
+        // Stage 6: AC-c -- no partial success (no APR record).
+        // ------------------------------------------------------------
+        mov rax, 6;
+        lea rcx, [rip + _efaw_stage];
+        mov [rcx], rax;
+
+        mov rdi, 1;                      // ELVJ_ST_APR_WRITES
+        call elevate_client_journal_stat;
+        cmp rax, 0;
+        jne efaw_fail_stage;
+
+        // ------------------------------------------------------------
+        // Success. Log OK, scrub state, return 0.
+        // ------------------------------------------------------------
+        mov rdi, 3;                      // KLOG_LEVEL_INFO
+        lea rsi, [rip + SUBSYS_BOOT];
+        lea rdx, [rip + efaw_ok];
+        call klog_s1;
+
+        call elevate_client_cap_reset;
+        call elevate_client_journal_reset;
+        call elevate_client_retry_reset;
+        xor rax, rax;
+        jmp efaw_out;
+
+      efaw_fail_stage:
+        lea rax, [rip + _efaw_stage];
+        mov r8, [rax];                   // value1 -- failing stage id
+        mov rdi, 1;                      // KLOG_LEVEL_ERROR
+        lea rsi, [rip + SUBSYS_BOOT];
+        lea rdx, [rip + efaw_fail];
+        lea rcx, [rip + k_line];         // key1 = "line"
+        call klog_s1_d1;
+        call elevate_client_cap_reset;
+        call elevate_client_journal_reset;
+        call elevate_client_retry_reset;
+        mov rax, 1;
+
+      efaw_out:
+        add rsp, 24;
+        ret
+      }
+    }
+}

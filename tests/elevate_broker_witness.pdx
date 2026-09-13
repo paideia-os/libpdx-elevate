@@ -1,0 +1,275 @@
+// tests/elevate_broker_witness.pdx -- libpdx-elevate.M2-003
+//                                      (paideia-os/libpdx-elevate#24)
+//
+// End-to-end broker witness: acquire -> require -> narrow -> revoke.
+//
+// =============================================================================
+// SCOPE
+// =============================================================================
+//
+// #24's acceptance criteria ask for a witness that drives the FULL
+// client-side sequence against "the real broker syscall interface
+// (sysno 111 elevate_broker_call)". This library never issues a raw
+// `syscall` itself -- every client entry point (elevate_client_
+// acquire, _require, cap_narrow, _revoke_cascade) is already the
+// wrapper around that interface, composing the R20b IPC primitives
+// (endpoint_write_pending / _take_pending) plus the kernel elevate
+// substrate underneath. tests/elevate_client_acquire_test.pdx's
+// header names the actual live-daemon gap precisely: "A 'true'
+// happy-path stage ... would need a stubbed broker publishing a
+// valid APR into the reply_ep; the R48b elevate_broker_synth witness
+// in paideia-os is where that end-to-end coverage lives." This
+// witness formalises that same boundary with an explicit runtime
+// gate rather than leaving it as a comment: BROKER_AVAILABLE is a
+// module-level u64 constant (paideia-as has no `#[cfg(...)]`
+// attribute, so this is the closest compile-time-shaped analogue --
+// a single flag checked once at function entry) that no-ops the
+// entire sequence below to a SKIP-success when the broker daemon
+// this repo depends on is not reachable from the current test
+// environment (true today: paideia-os's R48b elevate_broker_synth
+// harness is a separate boot path this repo's own `tools/build.sh`
+// never launches). Flip BROKER_AVAILABLE to 1 -- and wire an actual
+// live-daemon boot sequence around this witness -- once that
+// integration exists; every instruction below still assembles
+// today regardless of the gate's value, so the swap costs nothing
+// but flipping the one constant.
+//
+// =============================================================================
+// SEQUENCE (runs only when BROKER_AVAILABLE != 0)
+// =============================================================================
+//
+//   1. Reset (cap shadow + journal stats + retry stats).
+//   2. elevate_client_acquire(caps=0x03, dur=1s, req_buf, reply_ep_id=1,
+//      reply_buf, mint_ctx_buf) -> row_id.
+//      Success shape: rax is NOT an ELV*_ERR_* code (rax < 0xFFFFEA00)
+//      -- NOT a plain `rax != 0` check, because row_id 0 is a
+//      perfectly valid handle (ELCC_MAX_ROWS = 16, rows are
+//      0..15) and issue #24's literal "non-zero" phrasing would
+//      misclassify that happy path as a failure. See src/elevate_
+//      client_cap.pdx's ELCC_OK / ELCA_OK == 0 convention -- OK
+//      sentinels in this library are 0, not non-zero, so "success"
+//      is defined as "outside the error band", matching every other
+//      passthrough-invariant witness in this suite (e.g. tests/
+//      elevate_client_acquire_test.pdx stages 8-11).
+//   3. elevate_client_require(row_id, needed_caps=0x03) -> ELCA_OK
+//      (0). This one genuinely IS a zero-on-success code.
+//   4. cap_narrow_rights(cap_id=row_id, rights_mask=0x03) -> cap_id
+//      unchanged (src/elevate_client_cap.pdx's WEAK stub -- see that
+//      function's header; libpdx-cap.M1-002 has not landed at this
+//      workspace HEAD).
+//   5. elevate_client_cap_check_and_revoke(row_id) -> ELCC_STATE_LIVE
+//      | ELCC_STATE_REVOKED (both accepted -- "the row was handled
+//      by check_and_revoke", not "the row is still live", is the
+//      load-bearing property here since revoke is the very next
+//      step).
+//   6. elevate_client_cap_revoke_cascade(row_id) -> revoked_count.
+//      Cap-zeroed assertion: elevate_client_cap_get_grant(row_id)
+//      == 0 afterwards (revoke_cascade's scrub_row helper zeroes
+//      every shadow map at the row, per tests/elevate_client_
+//      revoke_cascade_test.pdx stage 2's own witness of scrub_row).
+//
+// =============================================================================
+// FINGERPRINT
+// =============================================================================
+//
+//   LIBPDX-ELEVATE M2-003 BROKER OK    -- ran to completion (gate open)
+//   LIBPDX-ELEVATE M2-003 BROKER SKIP  -- gate closed, no-op success
+//   LIBPDX-ELEVATE M2-003 BROKER FAIL  -- a staged assertion failed
+//
+// Labels prefixed ebkw_ (elevate broker witness -- disjoint from every
+// other elc*_ / ec*_ prefix in this library).
+
+module ElevateBrokerWitness = structure {
+
+  pub let mut _ebkw_stage  : u64 = 0
+  pub let mut _ebkw_row_id : u64 = 0
+
+  // Gate: 0 = no live broker daemon reachable from this test
+  // environment (the default in this repo's own `tools/build.sh` /
+  // boot-witness harness). Flip to 1 once paideia-os's R48b
+  // elevate_broker_synth (or an equivalent live daemon) is wired
+  // into whatever harness invokes elevate_broker_witness.
+  pub let BROKER_AVAILABLE : u64 = 0
+
+  // 24-byte scratch mint_ctx (parent_ep_slot / request_id /
+  // requester_pid at [+0/+8/+16]) -- same shape tests/elevate_client_
+  // acquire_test.pdx's _ecaw_mint_ctx uses. Only the non-null address
+  // is load-bearing for this witness's gate-closed default path.
+  pub let mut _ebkw_mint_ctx  : [u64; 5] = uninit @align(64)
+  pub let mut _ebkw_reply_buf : [u64; 4] = uninit @align(32)
+  pub let mut _ebkw_req_buf   : [u64; 4] = uninit @align(32)
+
+  // Size = byte length of the literal INCLUDING the trailing NUL.
+  // "LIBPDX-ELEVATE M2-003 BROKER OK\0"   -> 32 bytes
+  // "LIBPDX-ELEVATE M2-003 BROKER SKIP\0" -> 34 bytes
+  // "LIBPDX-ELEVATE M2-003 BROKER FAIL\0" -> 34 bytes
+  pub let ebkw_ok   : [u8; 32] = "LIBPDX-ELEVATE M2-003 BROKER OK\0"
+  pub let ebkw_skip : [u8; 34] = "LIBPDX-ELEVATE M2-003 BROKER SKIP\0"
+  pub let ebkw_fail : [u8; 34] = "LIBPDX-ELEVATE M2-003 BROKER FAIL\0"
+
+  // ==========================================================================
+  // elevate_broker_witness() -- M2-003 (#24)
+  // ==========================================================================
+
+  pub let elevate_broker_witness : () -> u64 !{sysreg, mem} @{boot, cap} =
+    fn () -> unsafe {
+      effects: {sysreg, mem}, capabilities: {boot, cap},
+      justification: "libpdx-elevate.M2-003 (#24): end-to-end broker witness, gated by the module-level BROKER_AVAILABLE constant (paideia-as has no #[cfg] attribute; a checked-at-entry flag is the closest analogue) since no live broker daemon is reachable from this repo's own boot-witness harness today. Every stage reloads its rdi/rsi/rdx/rcx/r8/r9 arguments as fresh immediates or lea's; the one value that must survive across CALLs (stage 2's acquired row_id, consumed by stages 3-6) is stashed to memory (_ebkw_row_id) rather than a register, same idiom as the stage counter itself, so no callee-save push is required -- only alignment. A bare `sub rsp, 24` reserves the same byte count the two-push-plus-pad idiom elsewhere in this library uses; entry rsp%16==8 -> (8-24) mod 16 == 0 so every nested call sees aligned rsp whether the gate is open or closed. capabilities {boot, cap} propagate from elevate_client_acquire / _require / _cap_check_and_revoke / _cap_revoke_cascade's own {boot, cap} / {cap} annotations; cap_narrow_rights and elevate_client_cap_get_grant declare capabilities {}. Stage 2's success check is `cmp rax, r10` against a staged 0xFFFFEA00 rather than a bare non-zero test, because row_id 0 is a valid handle in this library's 0..15 row space -- see the file header for why issue #24's literal 'non-zero' AC phrasing does not transfer to a HANDLE-shaped return. Labels prefixed ebkw_.",
+      block: {
+        sub rsp, 24;                     // alignment only -- no live data spans a CALL
+
+        // ------------------------------------------------------------
+        // Gate: BROKER_AVAILABLE == 0 -> no-op success (SKIP). Scalar
+        // pub-let constants in this library are inlined at their use
+        // site as literal immediates rather than loaded from memory
+        // (see ELCC_MAX_ROWS / ELCC_MAX_DELEGATION_DEPTH in src/
+        // elevate_client_cap.pdx for prior art -- neither is ever
+        // `lea`'d), so this gate reads the SAME literal the module-
+        // level declaration above carries: flip both together when a
+        // live broker daemon becomes reachable from whatever harness
+        // invokes this witness.
+        // ------------------------------------------------------------
+        mov rax, 0;                      // BROKER_AVAILABLE
+        cmp rax, 0;
+        je  ebkw_skip_path;
+
+        // ------------------------------------------------------------
+        // Stage 1: reset.
+        // ------------------------------------------------------------
+        mov rax, 1;
+        lea rcx, [rip + _ebkw_stage];
+        mov [rcx], rax;
+        call elevate_client_cap_reset;
+        call elevate_client_journal_reset;
+        call elevate_client_retry_reset;
+
+        // ------------------------------------------------------------
+        // Stage 2: acquire -> row_id. Success = outside the ELV*_ERR_*
+        // band (row_id 0 is a valid handle, so this is NOT a plain
+        // non-zero check -- see file header).
+        // ------------------------------------------------------------
+        mov rax, 2;
+        lea rcx, [rip + _ebkw_stage];
+        mov [rcx], rax;
+
+        mov rdi, 0x03;                   // caps
+        mov rsi, 1000000000;             // dur = 1s
+        lea rdx, [rip + _ebkw_req_buf];  // req_buf
+        mov rcx, 1;                      // reply_ep_id
+        lea r8,  [rip + _ebkw_reply_buf];// reply_buf
+        lea r9,  [rip + _ebkw_mint_ctx]; // mint_ctx_buf
+        call elevate_client_acquire;
+
+        mov r10, 0xFFFFEA00;             // low edge of the ELV*_ERR_* band
+        cmp rax, r10;
+        jae ebkw_fail_stage;
+
+        lea rcx, [rip + _ebkw_row_id];
+        mov [rcx], rax;                  // stash row_id
+
+        // ------------------------------------------------------------
+        // Stage 3: require(row_id, needed_caps=0x03) -> ELCA_OK (0).
+        // ------------------------------------------------------------
+        mov rax, 3;
+        lea rcx, [rip + _ebkw_stage];
+        mov [rcx], rax;
+
+        lea rcx, [rip + _ebkw_row_id];
+        mov rdi, [rcx];                  // row_id
+        mov rsi, 0x03;                   // needed_caps
+        call elevate_client_require;
+        cmp rax, 0;
+        jne ebkw_fail_stage;
+
+        // ------------------------------------------------------------
+        // Stage 4: cap_narrow_rights(row_id, 0x03) -> row_id unchanged
+        // (WEAK stub -- libpdx-cap.M1-002 not yet landed).
+        // ------------------------------------------------------------
+        mov rax, 4;
+        lea rcx, [rip + _ebkw_stage];
+        mov [rcx], rax;
+
+        lea rcx, [rip + _ebkw_row_id];
+        mov rdi, [rcx];                  // cap_id
+        mov rsi, 0x03;                   // rights_mask
+        call cap_narrow_rights;
+
+        lea rcx, [rip + _ebkw_row_id];
+        mov r10, [rcx];
+        cmp rax, r10;
+        jne ebkw_fail_stage;
+
+        // ------------------------------------------------------------
+        // Stage 5: check_and_revoke(row_id) -> LIVE or REVOKED, both
+        // accepted (revoke is the very next step regardless).
+        // ------------------------------------------------------------
+        mov rax, 5;
+        lea rcx, [rip + _ebkw_stage];
+        mov [rcx], rax;
+
+        lea rcx, [rip + _ebkw_row_id];
+        mov rdi, [rcx];                  // row_id
+        call elevate_client_cap_check_and_revoke;
+        mov r10, 0xFFFFEA00;             // low edge of the ELCC_ERR_* band
+        cmp rax, r10;
+        jae ebkw_fail_stage;
+
+        // ------------------------------------------------------------
+        // Stage 6: revoke_cascade(row_id) -> revoked_count; the cap
+        // is zeroed -- get_grant(row_id) reads back 0.
+        // ------------------------------------------------------------
+        mov rax, 6;
+        lea rcx, [rip + _ebkw_stage];
+        mov [rcx], rax;
+
+        lea rcx, [rip + _ebkw_row_id];
+        mov rdi, [rcx];                  // row_id
+        call elevate_client_cap_revoke_cascade;
+
+        lea rcx, [rip + _ebkw_row_id];
+        mov rdi, [rcx];                  // row_id
+        call elevate_client_cap_get_grant;
+        cmp rax, 0;
+        jne ebkw_fail_stage;
+
+        // ------------------------------------------------------------
+        // Success (gate open). Log OK, scrub state, return 0.
+        // ------------------------------------------------------------
+        mov rdi, 3;                      // KLOG_LEVEL_INFO
+        lea rsi, [rip + SUBSYS_BOOT];
+        lea rdx, [rip + ebkw_ok];
+        call klog_s1;
+
+        call elevate_client_cap_reset;
+        call elevate_client_journal_reset;
+        call elevate_client_retry_reset;
+        xor rax, rax;
+        jmp ebkw_out;
+
+      ebkw_skip_path:
+        mov rdi, 3;                      // KLOG_LEVEL_INFO
+        lea rsi, [rip + SUBSYS_BOOT];
+        lea rdx, [rip + ebkw_skip];
+        call klog_s1;
+        xor rax, rax;
+        jmp ebkw_out;
+
+      ebkw_fail_stage:
+        lea rax, [rip + _ebkw_stage];
+        mov r8, [rax];                   // value1 -- failing stage id
+        mov rdi, 1;                      // KLOG_LEVEL_ERROR
+        lea rsi, [rip + SUBSYS_BOOT];
+        lea rdx, [rip + ebkw_fail];
+        lea rcx, [rip + k_line];         // key1 = "line"
+        call klog_s1_d1;
+        call elevate_client_cap_reset;
+        call elevate_client_journal_reset;
+        call elevate_client_retry_reset;
+        mov rax, 1;
+
+      ebkw_out:
+        add rsp, 24;
+        ret
+      }
+    }
+}

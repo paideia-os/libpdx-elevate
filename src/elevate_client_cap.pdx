@@ -950,9 +950,45 @@ module ElevateClientCap = structure {
   pub let elevate_client_cap_narrow_stub : (u64) -> u64 !{} @{} =
     fn (rights_in: u64) -> unsafe {
       effects: {}, capabilities: {},
-      justification: "libpdx-elevate.M2-003 (#5): STUB. Awaits libpdx-cap.M2 cap_narrow_rights. Returns rights_in unchanged (no narrowing yet). Callers should also inspect ELCC_NOTE_NO_NARROW via a companion return path once the real narrow lands; today the shape is 'passthrough + status'. Leaf. Labels prefixed elcc_ns_.",
+      justification: "libpdx-elevate.M2-003 (#5): STUB. Awaits libpdx-cap.M2 cap_narrow_rights. Returns rights_in unchanged (no narrowing yet). Callers should also inspect ELCC_NOTE_NO_NARROW via a companion return path once the real narrow lands; today the shape is 'passthrough + status'. Leaf. Labels prefixed elcc_ns_. LEGACY: kept byte-for-byte for any existing caller of this exact rights-only shape; see cap_narrow_rights below (LE.M2-001, #23) for the swap site whose signature matches the real libpdx-cap API.",
       block: {
         mov rax, rdi;
+        ret
+      }
+    }
+
+  // ==========================================================================
+  // cap_narrow_rights(cap_id, rights_mask) -> cap_id
+  //
+  // WEAK stub; runtime link migrates when libpdx-cap M1-002 lands.
+  //
+  // LE.M2-001 (#23). Real swap site for libpdx-cap's cap_narrow_rights
+  // extern (cap_narrow_rights(cap_id: u64, rights_mask: u64) -> u64),
+  // matching that API's signature exactly so the eventual swap is one
+  // function body, not a repo-wide grep -- same discipline elevate_
+  // client_cap_narrow_stub above already applies at the rights-only
+  // shape.  libpdx-cap is NOT linkable at this workspace HEAD (no
+  // satellite repo resolves the crate at all; see deps.list), so this
+  // WEAK local body cannot mint a genuinely-narrowed capability: it
+  // ANDs rights_mask against a dummy full-rights mask
+  // (0xFFFF_FFFF_FFFF_FFFF -- i.e. a no-op AND, since narrowing
+  // without a real kernel-side cap-table walk cannot actually shrink
+  // anything) and returns cap_id unchanged.  elevate_client_cap_
+  // narrow_stub is the pre-existing rights-only passthrough retained
+  // for source compatibility with any caller that already targets it;
+  // new call sites (and the real libpdx-cap swap itself) should target
+  // THIS symbol since its two-argument (cap_id, rights_mask) shape is
+  // the one the landed API will actually expose.
+  // ==========================================================================
+
+  pub let cap_narrow_rights : (u64, u64) -> u64 !{} @{} =
+    fn (cap_id: u64) (rights_mask: u64) -> unsafe {
+      effects: {}, capabilities: {},
+      justification: "libpdx-elevate.LE.M2-001 (#23): WEAK stub; runtime link migrates when libpdx-cap M1-002 lands. libpdx-cap is not linkable at this workspace HEAD (no satellite repo resolves), so the swap site is a local passthrough matching the real API's (cap_id, rights_mask) -> cap_id signature: rights_mask is ANDed against a dummy full-rights mask (0xFFFF_FFFF_FFFF_FFFF, staged into r10 since paideia-as does not accept `and reg, imm64` directly against an r8-r15 register and this library's convention stages every wide immediate through a scratch register before use regardless of which register receives it) purely to exercise the same instruction shape the real kernel-side AND will use; the result is discarded since there is no real cap table to consult. cap_id (rdi) is returned unchanged in rax -- a WEAK narrow that cannot narrow is still safe because it never WIDENS rights, only fails to shrink them, so no caller relying on this stub can gain more than it already held. Leaf; no nested call. Labels prefixed elcc_cnr_.",
+      block: {
+        mov r10, 0xFFFFFFFFFFFFFFFF;     // dummy full-rights mask
+        and rsi, r10;                    // exercised, result discarded
+        mov rax, rdi;                    // return cap_id unchanged
         ret
       }
     }

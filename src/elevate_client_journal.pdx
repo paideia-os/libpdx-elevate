@@ -448,32 +448,40 @@ module ElevateClientJournal = structure {
   //                                       arg.  25 chars + \0 = 26 bytes.
   //   * _elevate_client_audit_file_append(seq, actor_fp_lo, body0, body1,
   //                                       body2) -> ()  !{mem} @{}
-  //                                    -- STUB.  Reserved slot at every one
-  //                                       of the four call sites listed in
-  //                                       the issue AC (REQ / APR / OP /
-  //                                       ATTEST).  Today it is a bare `ret`
-  //                                       -- fail-CLOSED (no line written,
-  //                                       and no fabricated line placed on
-  //                                       disk under this path either).
+  //                                    -- Reserved slot at every one of the
+  //                                       four call sites listed in the
+  //                                       issue AC (REQ / APR / OP /
+  //                                       ATTEST).  Now delegates to
+  //                                       src/elevate_audit_sink.pdx's
+  //                                       elevate_audit_sink_append (a WEAK
+  //                                       stub: fail-CLOSED, no line
+  //                                       written, no fabricated line
+  //                                       placed on disk under this path
+  //                                       either) -- see that module for
+  //                                       the real libpdx-audit swap site.
   //                                       When libpdx-audit#32 lands, the
-  //                                       body swaps to marshal the 6-field
-  //                                       line (see LINE FORMAT below) into
-  //                                       a caller-owned scratch and invoke
+  //                                       swap happens INSIDE elevate_
+  //                                       audit_sink_append's body: it
+  //                                       marshals the 6-field line (see
+  //                                       LINE FORMAT below) into a
+  //                                       caller-owned scratch and invokes
   //                                       audit_file_append(LE_AUDIT_SINK_
   //                                       PATH, 25, scratch, line_len) --
-  //                                       the FOUR call sites do NOT move,
-  //                                       so the swap is one function body,
-  //                                       not a repo-wide grep.
+  //                                       the FOUR call sites here, and
+  //                                       this wrapper's own signature,
+  //                                       do NOT move.
   //
-  // Effect posture is preserved.  The stub declares !{mem} @{} to match
-  // the four calling bodies (elevate_client_journal_req/_apr/_op/_attest),
-  // which are all !{mem} @{}.  When the real API arrives with its
-  // !{mem, sysreg} @{cap} effect tail, LE.M6-001's follow-up ticket will
-  // choose one of: (a) adopt the leaf variant of audit_file_append that
-  // stages into a bounded ring and defers the sysreg/cap syscall to a
-  // separate flush caller (preserves !{mem} @{}); or (b) take the v2.0
-  // wire break in a coordinated cascade bump.  Either way, the stub-to-real
-  // swap happens INSIDE this helper -- callers of the helper (the four
+  // Effect posture is preserved.  This wrapper still declares !{mem} @{}
+  // to match the four calling bodies (elevate_client_journal_req/_apr/
+  // _op/_attest), which are all !{mem} @{} -- a superset of the WEAK
+  // stub's own !{} @{} (safe: a caller may declare more than its callee
+  // needs). When the real API arrives with its !{mem, sysreg} @{cap}
+  // effect tail, LE.M6-001's follow-up ticket will choose one of: (a)
+  // adopt the leaf variant of audit_file_append that stages into a
+  // bounded ring and defers the sysreg/cap syscall to a separate flush
+  // caller (preserves !{mem} @{}); or (b) take the v2.0 wire break in a
+  // coordinated cascade bump. Either way, the stub-to-real swap happens
+  // INSIDE elevate_audit_sink_append -- callers of the helper (the four
   // journal bodies) are unaffected.
   //
   // LINE FORMAT (per issue #33 AC):
@@ -523,8 +531,19 @@ module ElevateClientJournal = structure {
   pub let _elevate_client_audit_file_append : (u64, u64, u64, u64, u64) -> () !{mem} @{} =
     fn (seq: u64) (actor_fp_lo: u64) (body0: u64) (body1: u64) (body2: u64) -> unsafe {
       effects: {mem}, capabilities: {},
-      justification: "libpdx-elevate.LE.M6-001 (paideia-os/libpdx-elevate#33): STUB. Awaits libpdx-audit#32 audit_file_append(path, path_len, line, line_len). Body is a bare `ret` -- fail-CLOSED (no line written; no fabricated line placed on disk under LE_AUDIT_SINK_PATH either). The five arguments are declared today so the four call sites (elevate_client_journal_req/_apr/_op and elevate_client_cap_attest) can plumb their live values through without a signature bump when the real API lands: seq comes from the successful uej_append return (stashed under the alignment pad at [rsp+8] in every caller), actor_fp_lo from r13 (or r12 in journal_req/apr/op), body0 is the caller's ELVJ_EVT_* discriminator (REQ=1, APR=2, OP=3, ATTEST=4), body1/body2 mirror what uej_append itself received. Kind is HARDCODED to UEJ_KIND_ELEVATE (5) inside this helper when the swap lands (all four sites are elevate-kind), staying at 5 params to reserve headroom under the paideia-as 0.36+ 6-param cap. Effect tail !{mem} @{} matches the four calling bodies precisely so this stub's presence does NOT widen any downstream effect signature -- exactly the property LE.M2-002 (#38) landed by adopting audit_append_leaf's !{mem} @{} leaf over the audit_begin/_record_output/_commit trio's !{mem, sysreg} @{cap, sched} tail. When libpdx-audit#32 lands, the follow-up swap picks between: (a) a _leaf variant that stages into a bounded ring + defers sysreg/cap syscall to a separate flush caller (preserves the effect posture), or (b) coordinated v2.0 wire break. Either way, the swap is one function body and NOT a repo-wide grep -- the four call sites are the only stable surface. Leaf; single `ret`. Labels prefixed elcs_fa_ (disjoint from every other elcj_/elcs_ prefix in this file).",
+      justification: "libpdx-elevate.LE.M6-001 (paideia-os/libpdx-elevate#33): now delegates to src/elevate_audit_sink.pdx's elevate_audit_sink_append (WEAK stub; runtime link migrates when libpdx-audit's audit_file_append lands -- libpdx-audit#32 remains PENDING per deps.list, no such symbol exists at any reachable version). This wrapper's own five-argument shape is UNCHANGED so none of the four call sites (elevate_client_journal_req/_apr/_op and elevate_client_cap_attest) need to move; it inserts the sixth argument (kind, hardcoded to UEJ_KIND_ELEVATE = 5, since all four sites are elevate-kind) and forwards. Register shuffle is a right-shift: r9<-r8 (body2), r8<-rcx (body1), rcx<-rdx (body0), rdx<-rsi (actor_fp_lo), rsi<-rdi (seq), rdi<-5 (kind) -- each source register is read exactly once, strictly before it becomes a destination later in the sequence, so no temp register is needed. `sub rsp, 8` aligns for the nested CALL (entry rsp%16==8, same convention _elevate_client_audit_stage uses immediately above); `add rsp, 8` restores before `ret`. Effect tail !{mem} @{} is unchanged (still matches the four calling bodies) even though the real callee (elevate_audit_sink_append) currently declares the narrower !{} @{} -- a caller declaring a superset of its callee's effects is always safe. Labels prefixed elcs_fa_ (disjoint from every other elcj_/elcs_ prefix in this file).",
       block: {
+        sub rsp, 8;                      // align for the nested call
+
+        mov r9, r8;                      // body2
+        mov r8, rcx;                     // body1
+        mov rcx, rdx;                    // body0
+        mov rdx, rsi;                    // actor_fp_lo
+        mov rsi, rdi;                    // seq
+        mov rdi, 5;                      // kind = UEJ_KIND_ELEVATE
+        call elevate_audit_sink_append;
+
+        add rsp, 8;
         ret
       }
     }
@@ -883,7 +902,7 @@ module ElevateClientJournal = structure {
   pub let elevate_client_journal_op : (u64, u64, u64) -> u64 !{mem} @{} =
     fn (actor_fp_lo: u64) (row_id: u64) (needed_caps: u64) -> unsafe {
       effects: {mem}, capabilities: {},
-      justification: "libpdx-elevate.ENH-004 (#16), extended at LE.M2-002 (#38) with the same libpdx-audit mirror the REQ/APR paths carry: append a per-op audit record so grant amplification (1 REQ/APR pair, N mutating uses) is legible to an auditor. Shape mirrors elevate_client_journal_req -- see that function's justification for the alignment / gate / mirror reasoning; the only differences are body0 = ELVJ_EVT_OP (3) and body1/body2 = (row_id, needed_caps) rather than (caps, dur_ns). Failure normalises to ELVJ_ERR_OP_JOURNAL_FAIL and bumps ELVJ_ST_OP_FAILS; success bumps ELVJ_ST_OP_WRITES. Labels prefixed elcj_jo_.",
+      justification: "libpdx-elevate.ENH-004 (#16), extended at LE.M2-002 (#38) with the same libpdx-audit mirror the REQ/APR paths carry, and at LE.M6-002 (#34) with a per-handle last-audit-seq/kind attribution stamp: append a per-op audit record so grant amplification (1 REQ/APR pair, N mutating uses) is legible to an auditor. Shape mirrors elevate_client_journal_req -- see that function's justification for the alignment / gate / mirror reasoning; the only differences are body0 = ELVJ_EVT_OP (3) and body1/body2 = (row_id, needed_caps) rather than (caps, dur_ns). Failure normalises to ELVJ_ERR_OP_JOURNAL_FAIL and bumps ELVJ_ST_OP_FAILS; success bumps ELVJ_ST_OP_WRITES. LE.M6-002 addition: unlike journal_req/journal_apr (which run before any row exists), journal_op already carries row_id (r13) as an argument, so its success path also calls elevate_client_cap_bind_last_audit(row_id, seq, kind=ELVJ_EVT_OP) -- same best-effort, return-ignored convention elevate_client_cap_attest already uses for its own stamp (LE.M5-001, #31) -- inside the same aligned window (rsp%16==0) the note + file-sink calls already run in, before the stashed seq is restored into rax. Labels prefixed elcj_jo_.",
       block: {
         push r12;
         push r13;
@@ -927,6 +946,15 @@ module ElevateClientJournal = structure {
         mov rcx, r13;                    // body1 = row_id
         mov r8,  r14;                    // body2 = needed_caps
         call _elevate_client_audit_file_append;
+
+        // ---- LE.M6-002 (#34): per-handle last-audit-seq/kind stamp.
+        //      seq is still at [rsp+8]; row_id (r13) is unchanged
+        //      since entry. Return ignored -- same best-effort
+        //      convention elevate_client_cap_attest's own stamp uses. --
+        mov rdi, r13;                    // row_id
+        mov rsi, [rsp + 8];              // seq
+        mov rdx, 3;                      // kind = ELVJ_EVT_OP
+        call elevate_client_cap_bind_last_audit;
 
         add rsp, 8;
         pop rax;
@@ -1091,6 +1119,68 @@ module ElevateClientJournal = structure {
         pop r14;
         pop r13;
         pop r12;
+        ret
+      }
+    }
+
+  // ==========================================================================
+  // elevate_client_last_audit_seq(h)  -> seq  | 0
+  // elevate_client_last_audit_kind(h) -> kind | 0
+  //
+  // LE.M6-002 (#34).  Client-facing attribution surface over the
+  // per-handle shadow fields LE.M5-001 (#31) already introduced at
+  // src/elevate_client_cap.pdx (`_elevate_client_cap_audit_seq_map` /
+  // `_audit_kind_map`, populated by `elevate_client_cap_bind_last_
+  // audit`). `h` IS the row_id every other public entry point in this
+  // library already calls a "handle" (elevate_client_acquire's return
+  // value; elevate_client_require / _require_j / _require_scoped's
+  // first argument) -- these two thin wrappers give that same handle
+  // an `elevate_client_*`-named query surface for "what was the last
+  // audit event stamped against this handle", so a caller does not
+  // need to know the cap-layer shadow-map internals (or the
+  // elevate_client_cap_* naming prefix) to ask the question.
+  //
+  // Call sites that stamp the shadow fields today: elevate_client_
+  // cap_attest (kind = ELVJ_EVT_ATTEST = 4, LE.M5-001) and elevate_
+  // client_journal_op (kind = ELVJ_EVT_OP = 3, LE.M6-002 addition
+  // above). elevate_client_journal_req / _apr do NOT stamp a handle:
+  // journal_req runs before any row exists (a REQ precedes the
+  // broker's APR, which is what elevate_client_acquire mints a row
+  // from), and journal_apr itself still runs one step before the
+  // mint -- neither has a row_id to stamp. A handle that was acquired
+  // but never subsequently attested or per-op-audited therefore
+  // reads 0 from both getters, which is also the "never attested"
+  // sentinel elevate_client_cap_derive's LE.M5-002 gate already
+  // relies on (see elevate_client_cap_get_last_audit_kind's own
+  // header) -- these wrappers do not change that convention, only
+  // rename the query surface.
+  //
+  // Both functions are pure thin wrappers (tail-call shape: move the
+  // argument into rdi is already the identity, so no register shuffle
+  // is even needed) over elevate_client_cap_get_last_audit_seq / _kind,
+  // which already bound-check row_id and return 0 out-of-range.
+  // ==========================================================================
+
+  pub let elevate_client_last_audit_seq : (u64) -> u64 !{mem} @{} =
+    fn (h: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "libpdx-elevate.LE.M6-002 (#34): thin client-facing wrapper over elevate_client_cap_get_last_audit_seq (src/elevate_client_cap.pdx, LE.M5-001 #31). h (rdi) is already the row_id argument the callee expects -- no register shuffle needed. `sub rsp, 8` aligns for the nested CALL (entry rsp%16==8, same convention every CALL site in this library follows regardless of whether the callee happens to be a leaf); `add rsp, 8` restores before `ret`. Labels prefixed elcva_ (disjoint from elcc_gls_/elcc_glk_, the wrapped function's own labels).",
+      block: {
+        sub rsp, 8;                      // align for the nested call
+        call elevate_client_cap_get_last_audit_seq;
+        add rsp, 8;
+        ret
+      }
+    }
+
+  pub let elevate_client_last_audit_kind : (u64) -> u64 !{mem} @{} =
+    fn (h: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "libpdx-elevate.LE.M6-002 (#34): thin client-facing wrapper over elevate_client_cap_get_last_audit_kind (src/elevate_client_cap.pdx, LE.M5-001 #31). Same pure-delegation shape as elevate_client_last_audit_seq above -- h (rdi) is already the row_id argument the callee expects. Labels prefixed elcva_ (disjoint from elcc_gls_/elcc_glk_, the wrapped function's own labels).",
+      block: {
+        sub rsp, 8;                      // align for the nested call
+        call elevate_client_cap_get_last_audit_kind;
+        add rsp, 8;
         ret
       }
     }

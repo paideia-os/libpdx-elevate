@@ -21,13 +21,22 @@
 # every function that would go through the pending lib is present today with
 # a direct kernel-primitive call marked as the swap site in the source.
 
-libpdx-cap        >=0.2.0   PENDING   elevate_client_cap_narrow_stub swap
-                                     (elevate_client_cap.pdx :90) —
-                                     replaces the stub body with
-                                     cap_narrow_rights when libpdx-cap.M2
-                                     lands.  Return shape unchanged; only
-                                     the ELCC_NOTE_NO_NARROW status code
-                                     retires.
+libpdx-cap        >=0.2.0   PENDING   LE.M2-001 (paideia-os/libpdx-elevate
+                                     #23, landed 2026-09-13 as a WEAK
+                                     stub): elevate_client_cap.pdx now
+                                     ships `cap_narrow_rights(cap_id,
+                                     rights_mask) -> cap_id`, matching
+                                     libpdx-cap's real API signature
+                                     one-for-one. No libpdx-cap satellite
+                                     repo resolves at this workspace HEAD,
+                                     so the body ANDs rights_mask against
+                                     a dummy full-rights mask (discarded)
+                                     and returns cap_id unchanged. Swap is
+                                     one function body when libpdx-cap
+                                     M1-002 lands. `elevate_client_cap_
+                                     narrow_stub` (the older rights-only
+                                     shape) is retained for source
+                                     compatibility.
 
 libpdx-audit      >=1.2.0   PENDING   LE.M6-001 (paideia-os/libpdx-elevate
                                      #33): file-sink API cascade.  libpdx-
@@ -35,16 +44,24 @@ libpdx-audit      >=1.2.0   PENDING   LE.M6-001 (paideia-os/libpdx-elevate
                                      audit_file_append(path_ptr, path_len,
                                      line_ptr, line_len) -> u64 for the
                                      canonical /system/audit/*.log sink.
-                                     Not yet resolved.  Meanwhile libpdx-
-                                     elevate ships a STUB helper (_elevate_
-                                     client_audit_file_append) at each of
-                                     the four LE.M6-001 call sites (journal
-                                     _req/_apr/_op + cap_attest); helper
-                                     body is a bare `ret` (fail-closed --
-                                     no line written, no fabricated line
-                                     placed on disk under LE_AUDIT_SINK_
-                                     PATH).  Swap is one function body
-                                     when libpdx-audit#32 lands.
+                                     Not yet resolved.  As of the 2026-09-13
+                                     Wave R landing, the named public sink
+                                     entry point exists as its own file
+                                     (src/elevate_audit_sink.pdx, `Module
+                                     ElevateAuditSink`, `elevate_audit_
+                                     sink_append(kind, seq, actor_fp_lo,
+                                     body0, body1, body2) -> u64`); the
+                                     four LE.M6-001 call sites (journal
+                                     _req/_apr/_op + cap_attest) route
+                                     through it via the unchanged private
+                                     _elevate_client_audit_file_append
+                                     wrapper. Body is still a WEAK stub
+                                     (fail-closed -- no line written, no
+                                     fabricated line placed on disk under
+                                     LE_AUDIT_SINK_PATH; returns 0/success
+                                     unconditionally).  Swap is one
+                                     function body when libpdx-audit#32
+                                     lands.
 
 libpdx-audit      >=1.1.2   PENDING   elevate_client_journal_req/_apr/_op
                                      (plus elevate_client_cap_attest and

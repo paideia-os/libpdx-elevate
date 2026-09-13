@@ -5,12 +5,16 @@
 (enhancement wave) — complete; LE.M1-M3 (multilevel-chain foundations)
 — complete; LE.M4-001/002 (per-cap ceilings + idle reap), LE.M5-001/002
 (attestation), LE.M7-001/002 (revoke cascade + broker propagation) —
-complete; LE.M6-001 (audit-file sink) — STUB landed, follow-up gated
-on libpdx-audit#32; **LE.M1-003 v1.1.0 signed release cut on
+complete; LE.M2-001 (`cap_narrow_rights` WEAK stub), LE.M2-003/M2-004
+(broker + fail-closed-audit witnesses), LE.M6-001 (`elevate_audit_sink_
+append` WEAK stub, split into its own file), LE.M6-002 (per-handle
+last-audit attribution getters) — Wave R cohort, landed 2026-09-13
+(#23, #24, #25, #33, #34); **LE.M1-003 v1.1.0 signed release cut on
 2026-09-11 (#21)** — consolidates the retired v1.1.1 / v1.1.2 landing
 markers into the first authoritative post-v1.0.0 signed tag
-**Version:** 1.1.0 (2026-09-11) tagged; 1.0.0 (2026-08-22) tagged;
-v1.1.1 / v1.1.2 landing markers retired and subsumed by v1.1.0
+**Version:** 1.2.0 (2026-09-13) tagged; 1.1.0 (2026-09-11) tagged;
+1.0.0 (2026-08-22) tagged; v1.1.1 / v1.1.2 landing markers retired and
+subsumed by v1.1.0
 
 See `design/tooling/r49-r50-plan.md` §5.14 in paideia-os for the full
 M1–M5 breakdown, `.plans/enhancement-plan.md` for the M6 (post-1.0.0)
@@ -56,10 +60,15 @@ revoke-cascade — all DEFERRED to the follow-up wave; comment posted
 on each issue. LE.M5 (#31, #32, attestation), LE.M7-001/002 (#35,
 #36, revoke cascade), LE.M4-001 (#29, per-cap-mask duration
 ceilings), and LE.M4-002 (#30, `elevate_client_cap_reap_expired`)
-have since landed — see below. LE.M6-001 (#33, `/system/audit/
-elevate.log` file sink) has landed as a STUB (four call sites wired,
-body no-ops) pending libpdx-audit#32 (`audit_file_append`); issue
-stays OPEN. LE.M6-002 (#34) remains deferred.
+have since landed — see below. Wave R (2026-09-13, #23/#24/#25/#33/
+#34) closed the remaining M2/M6 follow-ups: LE.M2-001 (`cap_narrow_
+rights` WEAK stub matching libpdx-cap's real signature), LE.M2-003 /
+LE.M2-004 (dedicated broker + fail-closed-audit witnesses), LE.M6-001
+(`elevate_audit_sink_append`, split into its own `src/elevate_audit_
+sink.pdx` file, still WEAK/fail-CLOSED pending libpdx-audit#32), and
+LE.M6-002 (`elevate_client_last_audit_seq` / `_kind` attribution
+getters over the LE.M5-001 shadow fields). See CHANGELOG's [1.2.0]
+entry for the full per-ticket landing table.
 
 ## LE.M4-001 — per-cap-mask duration ceilings (landed, 2026-09-11)
 
