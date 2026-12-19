@@ -14,6 +14,12 @@ _No pending entries._
 
 ---
 
+## [3.1.0] — 2026-12-19
+
+- `ElevateUser` names the broker's policy kinds its callers ask for, `ELVU_KIND_MOUNT_ROOT` and `ELVU_KIND_PDXFS_ADMIN`, so rm, mkfs.pdxfs, mount.pdxfs and umount.pdxfs reach the broker through `elevate_user_*` (paideia-os #2797).
+
+---
+
 ## [3.0.0] — 2026-12-19
 
 - Split (paideia-os #2785, #2788): `src/*.pdx` is a ring-3 client over raw syscalls and seeded caps (`elevate_user_request/_require/_release`), `src/kernel/` the kernel-side set; `elevate_client_require` and `_check_grant` compare kinds for equality (`ELCA_ERR_WRONG_KIND`), and `request_ex` sends `elevate_client_set_key`'s key (`ELVC_CTX_KEY_OFF` for the ctx variants). The kernel-side reply and EXP takes pass their buffer's size as `endpoint_take_pending`'s `dst_max` (paideia-os #2789).

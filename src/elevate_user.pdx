@@ -24,6 +24,10 @@ module ElevateUser = structure {
   pub let ELVU_SEED_BYTES      : u64 = 32
   pub let ELVU_BROKER_ENDPOINT : u64 = 16   // paideia-os ElevateBroker::ELEVATE_BROKER_ENDPOINT_ID
 
+  // Policy kinds a tool asks for: mirrors of paideia-os src/user/elevate_broker/policy.pdx's R_*.
+  pub let ELVU_KIND_MOUNT_ROOT  : u64 = 0x1002
+  pub let ELVU_KIND_PDXFS_ADMIN : u64 = 0x1003
+
   // A grant: what the broker granted and the clock ns it lapses at. Kind 0 is no grant.
   pub let ELVU_GRANT_BYTES      : u64 = 24
   pub let ELVU_GRANT_OFF_KIND   : u64 = 0

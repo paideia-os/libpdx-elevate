@@ -36,7 +36,7 @@ and the M4 smoke matrix compares packer output against `elv_pack_req`.
 
 ## API surface
 
-`src/*.pdx` is the ring-3 client a tool links, raw syscalls and seeded caps only: `ElevateUser` (`elevate_user_request(kind, key, window_ns, seed, grant)`, `elevate_user_require(grant, kind, key)`, `elevate_user_release(grant)`), `ElevateUserSys` and `ElevateRequest`. `src/kernel/` is the kernel-side set the boot witnesses use; it calls kernel-only symbols.
+`src/*.pdx` is the ring-3 client a tool links, raw syscalls and seeded caps only: `ElevateUser` (`elevate_user_request(kind, key, window_ns, seed, grant)`, `elevate_user_require(grant, kind, key)`, `elevate_user_release(grant)`, the policy kinds `ELVU_KIND_*`), `ElevateUserSys` and `ElevateRequest`. `src/kernel/` is the kernel-side set the boot witnesses use; it calls kernel-only symbols.
 
 ### `src/elevate_request.pdx` — module `ElevateRequest`
 
@@ -293,19 +293,9 @@ proceeding.
 
 ## Callers
 
-- **[rm](https://github.com/paideia-os/rm)** — *STILL needs migration
-  (unchanged since 2026-08-25).* Re-verified 2026-09-11 against
-  `rm@main` `src/elevate.pdx` (13302 bytes, `rm_check_and_request`,
-  rm.M3-004): the file still emits `call elevate_client_request;` at
-  the dispatch site (grep count: 4 mentions in the module; one live
-  `call` instruction), and still treats `ELVC_OK` or `ELVC_STUB` as
-  proceed. That entry-point name no longer exists in this library as
-  of ENH-005 (#12), so `rm`'s build breaks against v1.1.0 until it
-  either renames to `elevate_client_request_norealize` (if it wants
-  the non-dispatching probe) or, recommended, migrates to
-  `elevate_client_request_ex` / `elevate_client_acquire` (see the
-  v1.1.0 example below). Blocker is tracked in `rm`'s own repo per
-  the enhancement plan §6, not here.
+- **rm** (2.0.0), **mkfs.pdxfs** (1.5.0), **mount.pdxfs** (1.7.0), **umount.pdxfs** (1.5.0) — on the
+  ring-3 `ElevateUser` client since 3.1.0: each seeds the broker pair in its `_init_caps` and calls
+  `elevate_user_request` / `_require` / `_release` with an `ELVU_KIND_*`.
 - **[pkg](https://github.com/paideia-os/pkg)** — *MIGRATED (name
   rename only, disposition unchanged).* Re-verified 2026-09-11
   against `pkg@main` `src/pkg_elevate.pdx` (14331 bytes,
