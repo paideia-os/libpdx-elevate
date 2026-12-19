@@ -46,7 +46,8 @@ REQ-frame builder and the client-side mirrors of the kernel validators.
 | `elevate_request_duration_valid(dur) -> u64 !{} @{}` | `1` iff `dur ∈ [1 s, 1 h]`; mirror of kernel `elv_dur_valid`. **Deprecated at LE.M4-001 (#29)** for new pre-packer client-side use; kept for source-compat + still called by the packer for the `ELV_ERR_BAD_DUR` specific return. New callers should use `elevate_request_duration_valid_for`. |
 | `elevate_request_duration_valid_for(caps, dur) -> u64 !{} @{}` | **LE.M4-001 (#29).** `1` iff `dur` is `<=` the per-bit ceiling for every set bit in `caps` (combined ceiling = `min(_elv_bit_ceiling_ns[i])` over set bits). Returns `ELV_ERR_DUR_EXCEEDS_CEILING = 0xFFFFE5E9` on refusal. Named category ceilings: `ELV_CAP_R_ENUMERATE` / `_READ` = 1 h, `ELV_CAP_R_WRITE` = 60 s, `ELV_CAP_R_UNLINK` / `_MOUNT` = 30 s. |
 | `elevate_request_pack_op_word(caps, dur) -> u64 !{} @{}` | Pack `op \| (caps << 8)`; three gates in sequence: `cap_mask_valid` → `ELV_ERR_BAD_MASK`, `duration_valid` → `ELV_ERR_BAD_DUR`, `duration_valid_for` → `ELV_ERR_DUR_EXCEEDS_CEILING` (LE.M4-001). Mirror of `elv_pack_req` extended with the ceiling gate. |
-| `elevate_request_write_frame(buf, caps, dur) -> u64 !{mem} @{}` | Assemble the full 32-byte REQ frame into `buf`. `buf` is left untouched on any error (no partial write). Ceiling errors from the packer (LE.M4-001) propagate through the pack-err clause unchanged. |
+| `elevate_request_write_frame(buf, kind, key, window_ns, req_id) -> u64 !{mem} @{}` | Write svc.elevate-broker's request (`ELEVATE_REQ_*`) into `buf`; `buf` is left untouched on any error. |
+| `elevate_request_reply_check(req_buf, reply_buf, reply_len) -> u64 !{mem} @{}` | `ELV_OK` for a grant to this request, `ELV_ERR_DENIED` for a refusal, `ELV_ERR_STALE` for a reply to another request. |
 
 ### `src/elevate_client.pdx` — module `ElevateClient`
 
@@ -89,7 +90,7 @@ validation, and the M2 full-flow entry point.
 | `elevate_client_get_target_fp_lo() -> u64 !{mem} @{}` | Read that process-global fingerprint. |
 | `elevate_client_pack_hdr(reply_ep_id, payload_len) -> u64 !{} @{}` | Pack the 8-byte IPC frame header, byte-identical to `frame_encode`. |
 | `elevate_client_send_req(broker_ep_id, reply_ep_id, req_buf) -> u64 !{mem} @{}` | Publish the 32-byte REQ via `endpoint_write_pending`; any refusal collapses to `ELVC_ERR_SEND_FAIL`. |
-| `elevate_client_recv_reply(reply_ep_id, reply_buf, timeout_ns) -> u64 !{mem} @{boot}` | Bounded poll of `endpoint_take_pending` against an `hpet_now_ns` deadline; validates op == APR and `expire_ns != 0`. |
+| `elevate_client_recv_reply(reply_ep_id, reply_buf, timeout_ns, req_buf) -> u64 !{mem} @{boot}` | Bounded poll of `endpoint_take_pending` against an `hpet_now_ns` deadline; drops replies to other requests, `ELVC_ERR_DENIED` on a refusal. |
 | `elevate_client_check_grant(reply_buf, requested_caps) -> u64 !{mem} @{}` | `(granted & requested) == granted`; mirror of kernel `elv_check_grant`. |
 | `elevate_client_request_ex(caps, dur, req_buf, reply_ep_id, reply_buf, timeout_ns) -> u64 !{mem} @{boot}` | Full M2 flow: policy consult → REQ assemble → broker lookup → send → recv → grant-subset check. `timeout_ns == 0` selects fast/human by policy classification. |
 | `elevate_client_request_ex_ctx(caps, dur, req_buf, reply_ep_id, reply_buf, ctx_buf) -> u64 !{mem} @{boot}` | ENH-006: explicit-context twin of `elevate_client_request_ex` — reads `target_fp_lo` / fast / human / explicit-timeout from a caller-owned 32-byte `ctx_buf` instead of the process-global singletons, so concurrent flows in one process (e.g. a shell brokering several jobs) do not race each other. `ELVC_ERR_BAD_CTX` if `ctx_buf == 0`. |

@@ -10,23 +10,24 @@
 // stopped one step short of dispatch (lookup succeeded, no
 // endpoint_write_pending call); M2 lands the real transport half:
 //
-//   1. Assemble the 32-byte REQ payload into caller-provided req_buf
-//      via elevate_request_write_frame (M1).
+//   1. Write the broker request into caller-provided req_buf via
+//      elevate_request_write_frame, stamped with an HPET-ns request id.
 //   2. Resolve svc.elevate-broker via elevate_client_lookup_broker
 //      (M1).
 //   3. Pack the 8-byte IPC frame header inline (op=ELV_OP_REQ, ver=1,
-//      reply_endpoint_id=caller's ep, payload_len=32) matching the
+//      reply_endpoint_id=caller's ep, payload_len=40) matching the
 //      layout at src/kernel/core/ipc/frame.pdx §Storage strategy so
 //      the encoded hdr is byte-identical to what frame_encode would
 //      write.  Publish via endpoint_write_pending(broker_ep, hdr,
-//      req_buf, 32).
+//      req_buf, 40).
 //   4. Poll endpoint_take_pending(reply_ep_id, hdr_scratch, reply_buf)
 //      in a bounded loop; compute deadline = hpet_now_ns() + timeout
 //      up-front and refuse ELVC_ERR_TIMEOUT once now >= deadline.
-//   5. Parse the returned 32-byte APR payload: op == ELV_OP_APR,
-//      granted_caps is a subset of the requested mask (elv_check_grant
-//      semantics), expire_ns > 0.  Mismatch -> ELVC_ERR_BAD_REPLY /
-//      ELVC_ERR_GRANT_INVALID.
+//   5. Drop every reply elevate_request_reply_check calls stale; the
+//      verdict of the one carrying this request's id grants or is
+//      ELVC_ERR_DENIED.  On a grant reply_buf becomes the record the
+//      APR consumers read: [+8] the granted kind, [+16] the absolute
+//      expiry (arrival + window).
 //   6. Return ELVC_OK; the caller uses reply_buf's expire_ns as the
 //      cap's bounded-lifetime deadline (see elevate_client_cap.pdx,
 //      M2-003).
@@ -74,6 +75,8 @@
 //                                          max (8192); reply_buf field
 //                                          parses refused before touching
 //                                          the buffer.
+//   0xFFFFEA08  ELVC_ERR_DENIED        -- the broker's verdict for this
+//                                          request refuses
 //   0xFFFFEA0C  ELVC_ERR_RECV_FAIL     -- endpoint_take_pending refused
 //                                          (kept as M1-reserved alias for parity)
 //   0xFFFFEA0D  ELVC_ERR_SEND_FAIL     -- endpoint_write_pending refused
@@ -168,6 +171,7 @@ module ElevateClientSend = structure {
   // sink can tell "APR was validly shaped but semantically wrong"
   // from "APR frame length was implausible before we ever tried".
   pub let ELVC_ERR_BAD_REPLY_LEN  : u64 = 0xFFFFEA07
+  pub let ELVC_ERR_DENIED         : u64 = 0xFFFFEA08
 
   // ---- Default timeouts ----
   //
@@ -224,7 +228,7 @@ module ElevateClientSend = structure {
   pub let ELVS_FRAME_VER : u64 = 1
 
   // Payload sizes.
-  pub let ELVS_REQ_PAYLOAD_BYTES : u64 = 32       // matches ELEVATE_REQ_FRAME_BYTES
+  pub let ELVS_REQ_PAYLOAD_BYTES : u64 = 40       // matches ELEVATE_REQ_FRAME_BYTES
   pub let ELVS_APR_PAYLOAD_BYTES : u64 = 32       // approver frame is same shape
   pub let ELVS_EXP_PAYLOAD_BYTES : u64 = 32       // LE.M7-002 (#36); same 32-byte shape
 
@@ -403,7 +407,7 @@ module ElevateClientSend = structure {
   // Publish the caller-assembled REQ frame to the broker's endpoint.
   //
   // Preconditions:
-  //   * req_buf holds a valid 32-byte REQ payload assembled via
+  //   * req_buf holds a broker request written by
   //     elevate_request_write_frame.
   //   * broker_ep_id was resolved via elevate_client_lookup_broker.
   //   * reply_ep_id is 0 (reply-on-source) or in [1..127].
@@ -418,7 +422,7 @@ module ElevateClientSend = structure {
   pub let elevate_client_send_req : (u64, u64, u64) -> u64 !{mem} @{} =
     fn (broker_ep_id: u64) (reply_ep_id: u64) (req_buf: u64) -> unsafe {
       effects: {mem}, capabilities: {},
-      justification: "libpdx-elevate.M2-002 (#4): publish the 32-byte REQ payload on the broker endpoint. Four callee-save pushes (r12=broker_ep, r13=reply_ep, r14=req_buf, r15=packed hdr) + one 8-byte alignment pad = 40 bytes; entry rsp%16==8 -> (8 - 40) mod 16 == 0, so nested calls (elevate_client_pack_hdr, endpoint_write_pending) see aligned rsp before their CALL. broker_ep gate refuses ids >= 128 (endpoint_table has 128 slots per src/kernel/core/ipc/endpoint_table.pdx). endpoint_write_pending returns 0 on OK per its documented PENDING_WRITE_OK code; any non-zero collapses to ELVC_ERR_SEND_FAIL here (the caller cannot meaningfully act on the distinction, and the granular reason is available in the broker's own stats table). Labels prefixed elcs_sr_.",
+      justification: "libpdx-elevate.M2-002 (#4): publish the broker request (ELEVATE_REQ_FRAME_BYTES) on the broker endpoint. Four callee-save pushes (r12=broker_ep, r13=reply_ep, r14=req_buf, r15=packed hdr) + one 8-byte alignment pad = 40 bytes; entry rsp%16==8 -> (8 - 40) mod 16 == 0, so nested calls (elevate_client_pack_hdr, endpoint_write_pending) see aligned rsp before their CALL. broker_ep gate refuses ids >= 128 (endpoint_table has 128 slots per src/kernel/core/ipc/endpoint_table.pdx). endpoint_write_pending returns 0 on OK per its documented PENDING_WRITE_OK code; any non-zero collapses to ELVC_ERR_SEND_FAIL here (the caller cannot meaningfully act on the distinction, and the granular reason is available in the broker's own stats table). Labels prefixed elcs_sr_.",
       block: {
         push r12;
         push r13;
@@ -436,15 +440,15 @@ module ElevateClientSend = structure {
 
         // Pack the 8-byte hdr.
         mov rdi, r13;                    // reply_ep_id
-        mov rsi, 32;                     // payload_len = ELVS_REQ_PAYLOAD_BYTES
+        mov rsi, 40;                     // payload_len = ELVS_REQ_PAYLOAD_BYTES
         call elevate_client_pack_hdr;
         mov r15, rax;                    // r15 = packed hdr
 
-        // endpoint_write_pending(id=r12, hdr=r15, payload_ptr=r14, len=32).
+        // endpoint_write_pending(id=r12, hdr=r15, payload_ptr=r14, len=40).
         mov rdi, r12;
         mov rsi, r15;
         mov rdx, r14;
-        mov rcx, 32;
+        mov rcx, 40;                     // ELVS_REQ_PAYLOAD_BYTES
         call endpoint_write_pending;
         cmp rax, 0;
         jne elcs_sr_send_fail;
@@ -469,45 +473,22 @@ module ElevateClientSend = structure {
     }
 
   // ==========================================================================
-  // elevate_client_recv_reply(reply_ep_id, reply_buf, timeout_ns) -> ELVC_*
+  // elevate_client_recv_reply(reply_ep_id, reply_buf, timeout_ns, req_buf) -> ELVC_*
   //
-  // Bounded poll on the client's reply endpoint for an APR frame.
+  // Bounded poll on the client's reply endpoint for the broker's answer
+  // to req_buf.  A reply elevate_request_reply_check calls stale (a dead
+  // client's, left unread on the same endpoint) is dropped and the wait
+  // goes on until the deadline.  The tight spin is acceptable because
+  // the substrate exposes no "wait for endpoint fill" gate to the client.
   //
-  // Sequence:
-  //   * deadline = hpet_now_ns() + timeout_ns
-  //   * loop:
-  //       rc = endpoint_take_pending(reply_ep_id,
-  //                                  &_elevate_client_recv_hdr_scratch,
-  //                                  reply_buf)
-  //       if rc != 0xFFFFFFFFFFFFFFFF (a message was taken):
-  //           validate hdr.op == ELV_OP_APR and payload contents;
-  //           return ELVC_OK on match, ELVC_ERR_BAD_REPLY otherwise.
-  //       now = hpet_now_ns()
-  //       if now >= deadline: return ELVC_ERR_TIMEOUT
-  //
-  // The tight spin is acceptable at M2 because the R42/R48 substrate
-  // does not yet expose a kernel-level "wait for endpoint fill" gate
-  // to userspace; a `pause` insertion is a follow-up optimisation.
-  //
-  // A hpet_now_ns return of 0 (called before hpet_init) is treated as
-  // "no monotonic clock available" and the poll runs one iteration
-  // then returns TIMEOUT -- prevents an infinite spin in an
-  // early-boot smoke fixture where the broker was never going to
-  // reply anyway.
-  //
-  // Register plan:
-  //   rbx = reply_ep_id
-  //   r12 = reply_buf
-  //   r13 = deadline_ns
-  //   r14 = APR payload op word (loaded from reply_buf after take)
-  //   Five pushes + one alignment pad = 48 bytes across three nested
-  //   calls (hpet_now_ns twice, endpoint_take_pending).
+  // hpet_now_ns == 0 (before hpet_init) means "no monotonic clock": the
+  // deadline is 0 and the poll runs one take before ELVC_ERR_TIMEOUT.
   // ==========================================================================
 
-  pub let elevate_client_recv_reply : (u64, u64, u64) -> u64 !{mem} @{boot} =
-    fn (reply_ep_id: u64) (reply_buf: u64) (timeout_ns: u64) -> unsafe {
+  pub let elevate_client_recv_reply : (u64, u64, u64, u64) -> u64 !{mem} @{boot} =
+    fn (reply_ep_id: u64) (reply_buf: u64) (timeout_ns: u64) (req_buf: u64) -> unsafe {
       effects: {mem}, capabilities: {boot},
-      justification: "libpdx-elevate.M2-002 (#4): bounded polling wait for an APR reply frame. hpet_now_ns carries {boot} because it reads _hpet_ctx (see src/kernel/core/time/hpet.pdx:242); we inherit it upward. Register plan: rbx=reply_ep_id, r12=reply_buf, r13=deadline_ns, r14=work scratch, r15=hdr scratch VA (unused today but reserved for a payload-len probe follow-up). Five callee-save pushes (5*8=40 bytes) -- entry rsp%16==8 -> (8 - 40) mod 16 == 0, so nested calls (hpet_now_ns, endpoint_take_pending) see aligned rsp before their CALL; no additional pad required. Sentinel PENDING_TAKE_EMPTY (0xFFFFFFFFFFFFFFFF) exceeds imm32 so it is staged in r10. The hpet_now_ns==0 gate at the top is a boot-window safety net; the M2 smoke fixtures that run before hpet_init would otherwise spin forever, and returning TIMEOUT is the strictly-conservative answer for 'we cannot tell whether the deadline has passed'. Labels prefixed elcs_rr_.",
+      justification: "Only a reply carrying this request's id is read for a verdict, so a dead client's unread one is never taken as the answer. On a grant reply_buf becomes the record the APR consumers read: the kind asked, and arrival plus window.",
       block: {
         push rbx;
         push r12;
@@ -517,137 +498,77 @@ module ElevateClientSend = structure {
 
         mov rbx, rdi;                    // reply_ep_id
         mov r12, rsi;                    // reply_buf
+        mov r14, rdx;                    // timeout_ns, until the deadline is set
+        mov r15, rcx;                    // req_buf
 
-        // Reply endpoint id gate.
         cmp rbx, 1;
         jb  elcs_rr_bad_ep;
         cmp rbx, 127;
         ja  elcs_rr_bad_ep;
+        cmp r15, 0;
+        je  elcs_rr_bad_buf;
 
-        // Compute deadline = hpet_now_ns() + timeout_ns.  If hpet is
-        // unarmed (returns 0), we treat "no monotonic clock" as
-        // "cannot bound a wait" and return TIMEOUT after one loop iter.
-        //
-        // LE.M2-hardening G2 (#48) fix: timeout_ns arrives in rdx, but
-        // rdx is caller-saved -- hpet_now_ns is free to clobber it,
-        // and empirically does on the current substrate (its own
-        // internal rdtsc mulqx path writes rdx as the imul high half).
-        // Stash timeout_ns into the ALREADY-PUSHED r14 (callee-save,
-        // survives the CALL) BEFORE hpet_now_ns runs; consume from r14
-        // in the deadline compute.  Without this stash the deadline
-        // was `now + (whatever rdx happened to be)`, which is
-        // typically a huge value -- the recv loop then spins for the
-        // full u64 wraparound rather than the caller's actual
-        // timeout.  r14 is only reused later as an APR-op-word scratch
-        // at elcs_rr_got_msg, well after this add.
-        mov r14, rdx;                    // stash timeout_ns
         call hpet_now_ns;
         cmp rax, 0;
         je  elcs_rr_no_clock;
-        add rax, r14;                    // deadline = now + timeout_ns
-        mov r13, rax;
+        add rax, r14;
+        mov r13, rax;                    // deadline
         jmp elcs_rr_loop;
 
       elcs_rr_no_clock:
-        // deadline == 0 forces the first "now >= deadline" branch to fire.
         xor r13, r13;
 
       elcs_rr_loop:
-        // Attempt to consume a pending message.
         mov rdi, rbx;
         lea rsi, [rip + _elevate_client_recv_hdr_scratch];
         mov rdx, r12;
         call endpoint_take_pending;
         mov r10, 0xFFFFFFFFFFFFFFFF;     // PENDING_TAKE_EMPTY
         cmp rax, r10;
-        jne elcs_rr_got_msg;
-
-        // Empty; check timeout.
-        call hpet_now_ns;
-        cmp rax, r13;
-        jae elcs_rr_timeout;
-
-        // Not yet deadline -- respin.
-        jmp elcs_rr_loop;
-
-      elcs_rr_got_msg:
-        // rax = payload_len returned by endpoint_take_pending.  A
-        // valid APR carries 32 bytes; a shorter reply cannot hold a
-        // full op_word + body -> BAD_REPLY.
-        cmp rax, 32;
-        jb  elcs_rr_bad_reply;
-        // LE.M2-hardening G8 (#51): defensive upper-bound gate.  The
-        // substrate frame max is 8192 (src/kernel/core/ipc/frame.pdx
-        // MAX_FRAME_BYTES) -- a length above that reflects a
-        // corrupted len field or a substrate bug and the subsequent
-        // field parses (op word at +0, granted_caps at +8, expire_ns
-        // at +16) must never proceed against an implausible buffer.
-        // 8192 fits imm32 -> immediate compare.
+        je  elcs_rr_wait;
+        // A length above the substrate frame max is corruption, not a stale reply.
         cmp rax, 8192;
         ja  elcs_rr_bad_reply_len;
 
-        // First 8 bytes of reply_buf are the packed op_word.
-        mov r14, [r12 + 0];
-        // Low byte of op_word must equal ELV_OP_APR (2).
-        mov r10, r14;
-        and r10, 0xFF;
-        cmp r10, 2;
-        jne elcs_rr_bad_reply;
+        mov rdi, r15;
+        mov rsi, r12;
+        mov rdx, rax;
+        call elevate_request_reply_check;
+        mov r10, 0xFFFFE5E8;             // ELV_ERR_STALE
+        cmp rax, r10;
+        je  elcs_rr_wait;
+        cmp rax, 0;                      // ELV_OK
+        jne elcs_rr_denied;
 
-        // expire_ns lives at reply_buf + 16 (body word 1 per elevate_
-        // channel.pdx §1).  Zero is refused (approver must set a real
-        // deadline; a 0-expire APR would let the caller mint a
-        // permanent cap).
-        mov r10, [r12 + 16];
-        cmp r10, 0;
-        je  elcs_rr_bad_expire;
-
+        mov rax, [r15 + 0];              // ELEVATE_REQ_OFF_KIND
+        mov [r12 + 8], rax;
+        call hpet_now_ns;
+        mov r10, [r15 + 16];             // ELEVATE_REQ_OFF_WINDOW
+        add rax, r10;
+        mov [r12 + 16], rax;
         xor rax, rax;                    // ELVC_OK
-        pop r15;
-        pop r14;
-        pop r13;
-        pop r12;
-        pop rbx;
-        ret;
+        jmp elcs_rr_out;
 
-      elcs_rr_bad_reply:
-        mov rax, 0xFFFFEA02;             // ELVC_ERR_BAD_REPLY
-        pop r15;
-        pop r14;
-        pop r13;
-        pop r12;
-        pop rbx;
-        ret;
+      elcs_rr_wait:
+        call hpet_now_ns;
+        cmp rax, r13;
+        jb  elcs_rr_loop;
+        mov rax, 0xFFFFEA01;             // ELVC_ERR_TIMEOUT
+        jmp elcs_rr_out;
 
+      elcs_rr_denied:
+        mov rax, 0xFFFFEA08;             // ELVC_ERR_DENIED
+        jmp elcs_rr_out;
       elcs_rr_bad_reply_len:
         mov rax, 0xFFFFEA07;             // ELVC_ERR_BAD_REPLY_LEN
-        pop r15;
-        pop r14;
-        pop r13;
-        pop r12;
-        pop rbx;
-        ret;
-
-      elcs_rr_bad_expire:
-        mov rax, 0xFFFFEA04;             // ELVC_ERR_BAD_EXPIRE
-        pop r15;
-        pop r14;
-        pop r13;
-        pop r12;
-        pop rbx;
-        ret;
-
+        jmp elcs_rr_out;
+      elcs_rr_bad_buf:
+        mov rax, 0xFFFFEA0B;             // ELVC_ERR_BAD_BUF
+        jmp elcs_rr_out;
       elcs_rr_bad_ep:
         mov rax, 0xFFFFEA05;             // ELVC_ERR_BAD_REPLY_EP
-        pop r15;
-        pop r14;
-        pop r13;
-        pop r12;
-        pop rbx;
-        ret;
 
-      elcs_rr_timeout:
-        mov rax, 0xFFFFEA01;             // ELVC_ERR_TIMEOUT
+      elcs_rr_out:
         pop r15;
         pop r14;
         pop r13;
@@ -690,15 +611,16 @@ module ElevateClientSend = structure {
     }
 
   // ==========================================================================
-  // elevate_client_request_ex(caps, dur, req_buf, reply_ep_id,
+  // elevate_client_request_ex(kind, window_ns, req_buf, reply_ep_id,
   //                           reply_buf, timeout_ns) -> ELVC_*
   //
   // The M2 full-flow entry point: policy consult (fast-path
-  // classification), REQ assemble, REQ send, APR recv, grant subset
-  // validation.  Returns ELVC_OK when the APR is validated end-to-
-  // end; the caller then holds the reply_buf + expire_ns needed to
-  // mint the KIND_ELEVATE_CHANNEL cap in elevate_client_cap.pdx
-  // (M2-003).
+  // classification), broker request, send, verdict wait, grant
+  // check.  The layers above still name the first two arguments
+  // caps and dur; on the wire they are the broker's kind and window.
+  // Returns ELVC_OK on a grant; the caller then holds the reply_buf
+  // + expire_ns needed to mint the KIND_ELEVATE_CHANNEL cap in
+  // elevate_client_cap.pdx (M2-003).
   //
   // timeout_ns semantics:
   //   * 0  -> use ELVC_FAST_TIMEOUT_DEFAULT_NS on a policy hit,
@@ -716,7 +638,7 @@ module ElevateClientSend = structure {
   // libpdx-elevate.M2 close).
   //
   // Register plan:
-  //   rdi=caps, rsi=dur, rdx=req_buf, rcx=reply_ep_id,
+  //   rdi=kind, rsi=window_ns, rdx=req_buf, rcx=reply_ep_id,
   //   r8=reply_buf, r9=timeout_ns.
   // Six callee-save pushes + one 8-byte alignment pad = 56 bytes;
   // entry rsp%16==8 -> (8-56) mod 16 == 0 across every nested call.
@@ -772,10 +694,13 @@ module ElevateClientSend = structure {
         mov rbp, rax;
 
       elcs_rx_have_timeout:
-        // ---- Step 2: assemble REQ frame ----
+        // ---- Step 2: write the broker request, its id an HPET timestamp ----
+        call hpet_now_ns;
+        mov r8, rax;                     // req_id
         mov rdi, r13;                    // req_buf
-        mov rsi, r12;                    // caps
-        mov rdx, [rsp + 0];              // dur (from stash)
+        mov rsi, r12;                    // kind
+        xor rdx, rdx;                    // key: none on this path
+        mov rcx, [rsp + 0];              // window_ns (from stash)
         call elevate_request_write_frame;
         cmp rax, 0;
         jne elcs_rx_pack_fail;
@@ -795,13 +720,14 @@ module ElevateClientSend = structure {
         cmp rax, 0;
         jne elcs_rx_send_fail;
 
-        // ---- Step 5: recv APR with timeout ----
+        // ---- Step 5: wait for the verdict on this request ----
         mov rdi, r15;                    // reply_ep_id
         mov rsi, r14;                    // reply_buf
         mov rdx, rbp;                    // effective timeout
+        mov rcx, r13;                    // req_buf
         call elevate_client_recv_reply;
         cmp rax, 0;
-        jne elcs_rx_out;                 // TIMEOUT / BAD_REPLY / BAD_EXPIRE pass through
+        jne elcs_rx_out;                 // TIMEOUT / DENIED pass through
 
         // ---- Step 6: validate grant subset ----
         mov rdi, r14;                    // reply_buf
@@ -940,7 +866,7 @@ module ElevateClientSend = structure {
     }
 
   // ==========================================================================
-  // elevate_client_request_ex_ctx(caps, dur, req_buf, reply_ep_id,
+  // elevate_client_request_ex_ctx(kind, window_ns, req_buf, reply_ep_id,
   //                               reply_buf, ctx_buf) -> ELVC_*
   //
   // ENH-006 (#17).  BYTE-FOR-BYTE the same flow as elevate_client_
@@ -1041,10 +967,13 @@ module ElevateClientSend = structure {
       elcx_rx_have_timeout:
         mov rbp, rax;                    // effective_timeout_ns
 
-        // ---- Step 2: assemble REQ frame ----
+        // ---- Step 2: write the broker request, its id an HPET timestamp ----
+        call hpet_now_ns;
+        mov r8, rax;                     // req_id
         mov rdi, r13;                    // req_buf
-        mov rsi, r12;                    // caps
-        mov rdx, [rsp + 0];              // dur (from stash)
+        mov rsi, r12;                    // kind
+        xor rdx, rdx;                    // key: none on this path
+        mov rcx, [rsp + 0];              // window_ns (from stash)
         call elevate_request_write_frame;
         cmp rax, 0;
         jne elcx_rx_pack_fail;
@@ -1064,13 +993,14 @@ module ElevateClientSend = structure {
         cmp rax, 0;
         jne elcx_rx_send_fail;
 
-        // ---- Step 5: recv APR with timeout ----
+        // ---- Step 5: wait for the verdict on this request ----
         mov rdi, r15;                    // reply_ep_id
         mov rsi, r14;                    // reply_buf
         mov rdx, rbp;                    // effective timeout
+        mov rcx, r13;                    // req_buf
         call elevate_client_recv_reply;
         cmp rax, 0;
-        jne elcx_rx_out;                 // TIMEOUT / BAD_REPLY / BAD_EXPIRE pass through
+        jne elcx_rx_out;                 // TIMEOUT / DENIED pass through
 
         // ---- Step 6: validate grant subset ----
         mov rdi, r14;                    // reply_buf

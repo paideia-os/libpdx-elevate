@@ -14,6 +14,12 @@ _No pending entries._
 
 ---
 
+## [2.0.0] — 2026-12-19
+
+- Requests use svc.elevate-broker's layout (kind, key, window, reserved, id; paideia-os #2781): `elevate_request_write_frame(buf, kind, key, window_ns, req_id)`; `elevate_client_recv_reply` takes `req_buf`, drops a reply whose id is not the request's (`elevate_request_reply_check`) and returns `ELVC_ERR_DENIED` for a refusing verdict.
+
+---
+
 ## [1.2.0] — 2026-09-13 — Wave R cohort (#23, #24, #25, #33, #34)
 
 Five-issue landing closing out the M2 / M6 follow-up wave opened at

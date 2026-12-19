@@ -38,7 +38,7 @@
 //   8.  check_grant(reply_buf, requested=0x03) with granted=0x07 at
 //       reply_buf+8 -> ELVC_ERR_GRANT_INVALID (0xFFFFEA03).  A grant
 //       exceeding the request (bit 2 was not requested) is refused.
-//   9.  recv_reply(reply_ep=127, buf, timeout=0) -- bounded-recv
+//   9.  recv_reply(reply_ep=127, buf, timeout=0, req) -- bounded-recv
 //       timeout.  Endpoint 127 has never received a message in this
 //       boot, so endpoint_take_pending returns the PENDING_TAKE_EMPTY
 //       sentinel; the deadline check (now >= now+0) fires immediately
@@ -101,7 +101,7 @@ module ElevateClientSendTest = structure {
   // the ctx_buf==0 gate fires first -- but valid to pass a non-null
   // buffer so a future extension of the gate does not spurious-fault
   // this witness on a nested null-buffer refusal).
-  pub let mut _ecsw_req_buf : [u64; 4] = uninit @align(32)
+  pub let mut _ecsw_req_buf : [u64; 5] = uninit @align(32)
 
   pub let ecsw_ok   : [u8; 29] = "LIBPDX-ELEVATE LE.M1 SEND OK\0"
   pub let ecsw_fail : [u8; 31] = "LIBPDX-ELEVATE LE.M1 SEND FAIL\0"
@@ -249,6 +249,7 @@ module ElevateClientSendTest = structure {
         mov rdi, 127;                    // reply_ep_id (max valid)
         lea rsi, [rip + _ecsw_reply_buf];
         xor rdx, rdx;                    // timeout_ns = 0
+        lea rcx, [rip + _ecsw_req_buf];  // the request awaiting a verdict
         call elevate_client_recv_reply;
         mov r10, 0xFFFFEA01;             // ELVC_ERR_TIMEOUT
         cmp rax, r10;

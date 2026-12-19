@@ -12,7 +12,8 @@ last-audit attribution getters) — Wave R cohort, landed 2026-09-13
 (#23, #24, #25, #33, #34); **LE.M1-003 v1.1.0 signed release cut on
 2026-09-11 (#21)** — consolidates the retired v1.1.1 / v1.1.2 landing
 markers into the first authoritative post-v1.0.0 signed tag
-**Version:** 1.2.0 (2026-09-13) tagged; 1.1.0 (2026-09-11) tagged;
+**Version:** 2.0.0 (2026-12-19) svc.elevate-broker request layout and reply id;
+1.2.0 (2026-09-13) tagged; 1.1.0 (2026-09-11) tagged;
 1.0.0 (2026-08-22) tagged; v1.1.1 / v1.1.2 landing markers retired and
 subsumed by v1.1.0
 

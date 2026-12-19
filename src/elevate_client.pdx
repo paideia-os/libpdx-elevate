@@ -263,7 +263,7 @@ module ElevateClient = structure {
   // Sequence:
   //
   //   (1) Gate req_buf != 0 AND reply_buf != 0 -> ELVC_ERR_BAD_BUF.
-  //   (2) elevate_request_write_frame(req_buf, caps, dur) -- assemble
+  //   (2) elevate_request_write_frame(req_buf, kind, 0, window, 0) -- write
   //       the REQ frame into caller-provided scratch.  Any pack error
   //       propagates as ELVC_ERR_PACK_FAIL (the specific ELV_ERR_* is
   //       observable in the caller's own error path via a second call
@@ -316,10 +316,12 @@ module ElevateClient = structure {
         cmp r15, 0;
         je  elc_rq_bad_buf;
 
-        // (2) Assemble REQ frame into req_buf.
+        // (2) Write the broker request into req_buf; id 0, since no reply is awaited.
         mov rdi, r14;
-        mov rsi, r12;
-        mov rdx, r13;
+        mov rsi, r12;                    // kind
+        xor rdx, rdx;                    // key
+        mov rcx, r13;                    // window_ns
+        xor r8, r8;                      // req_id
         call elevate_request_write_frame;
         cmp rax, 0;
         jne elc_rq_pack_fail;

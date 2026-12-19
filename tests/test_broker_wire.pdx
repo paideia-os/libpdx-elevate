@@ -1,0 +1,223 @@
+// L1 for the broker request writer and the reply-id check (src/elevate_request.pdx). Each case returns 0,
+// or the number of the check that failed. Requests carry id 0x1D unless a case says otherwise.
+module TestBrokerWire = structure {
+
+  pub let mut _elvw_req   : [u64; 5] = uninit @align(8)
+  pub let mut _elvw_reply : [u64; 2] = uninit @align(8)
+
+  // elvw_poison() -> (): every request word 0xEE.., so a word the writer skips shows.
+  pub let elvw_poison : () -> () !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "A word the writer leaves alone keeps a value no field can take.",
+      block: {
+        lea rcx, [rip + _elvw_req];
+        mov rax, 0xEEEEEEEEEEEEEEEE;
+        mov [rcx + 0], rax;
+        mov [rcx + 8], rax;
+        mov [rcx + 16], rax;
+        mov [rcx + 24], rax;
+        mov [rcx + 32], rax;
+        ret
+      }
+    }
+
+  // elvw_check(verdict, id, len) -> elevate_request_reply_check of that reply against _elvw_req
+  pub let elvw_check : (u64, u64, u64) -> u64 !{mem} @{} =
+    fn (verdict: u64) (id: u64) (len: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Builds the reply the broker would send and checks it against the request under test.",
+      block: {
+        sub rsp, 8;
+        lea rax, [rip + _elvw_reply];
+        mov [rax + 0], rdi;
+        mov [rax + 8], rsi;
+        lea rdi, [rip + _elvw_req];
+        mov rsi, rax;
+        call elevate_request_reply_check;
+        add rsp, 8;
+        ret
+      }
+    }
+
+  // elvw_write(id) -> write_frame of an R_USER_SIGN request for key 0x77, a 60 s window and that id
+  pub let elvw_write : (u64) -> u64 !{mem} @{} =
+    fn (id: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "The request every case starts from: the broker's keyed kind, so every field is non-zero.",
+      block: {
+        sub rsp, 8;
+        mov r8, rdi;
+        lea rdi, [rip + _elvw_req];
+        mov rsi, 0x1004;                     // R_USER_SIGN
+        mov rdx, 0x77;
+        mov rcx, 60000000000;
+        call elevate_request_write_frame;
+        add rsp, 8;
+        ret
+      }
+    }
+
+  // Kind, key, window, reserved, id: the broker's order, every word written.
+  pub let elvw_case_layout : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Checks each word the writer puts in the poisoned request.",
+      block: {
+        sub rsp, 8;
+        call elvw_poison;
+        mov rdi, 0x1D;
+        call elvw_write;
+        mov rcx, rax;
+        mov rax, 1;
+        cmp rcx, 0;                          // ELV_OK
+        jne elvw_cl_out;
+        lea rcx, [rip + _elvw_req];
+        mov rax, 2;
+        mov rdx, [rcx + 0];
+        cmp rdx, 0x1004;
+        jne elvw_cl_out;
+        mov rax, 3;
+        mov rdx, [rcx + 8];
+        cmp rdx, 0x77;
+        jne elvw_cl_out;
+        mov rax, 4;
+        mov rdx, [rcx + 16];
+        mov r8, 60000000000;
+        cmp rdx, r8;
+        jne elvw_cl_out;
+        mov rax, 5;
+        mov rdx, [rcx + 24];
+        cmp rdx, 0;
+        jne elvw_cl_out;
+        mov rax, 6;
+        mov rdx, [rcx + 32];
+        cmp rdx, 0x1D;
+        jne elvw_cl_out;
+        xor rax, rax;
+      elvw_cl_out:
+        add rsp, 8;
+        ret
+      }
+    }
+
+  // A null buffer or a window outside ELV_DUR_MIN_NS..ELV_DUR_MAX_NS is refused, and nothing is written.
+  pub let elvw_case_refusals : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Both refusals return their code before any store.",
+      block: {
+        sub rsp, 8;
+        call elvw_poison;
+        xor rdi, rdi;
+        mov rsi, 0x1004;
+        xor rdx, rdx;
+        mov rcx, 60000000000;
+        mov r8, 0x1D;
+        call elevate_request_write_frame;
+        mov rcx, 0xFFFFE5EA;                 // ELV_ERR_BAD_BUF
+        cmp rax, rcx;
+        mov rax, 1;
+        jne elvw_cr_out;
+        lea rdi, [rip + _elvw_req];
+        mov rsi, 0x1004;
+        xor rdx, rdx;
+        xor rcx, rcx;                        // window 0
+        mov r8, 0x1D;
+        call elevate_request_write_frame;
+        mov rcx, 0xFFFFE5ED;                 // ELV_ERR_BAD_DUR
+        cmp rax, rcx;
+        mov rax, 2;
+        jne elvw_cr_out;
+        lea rcx, [rip + _elvw_req];
+        mov rdx, [rcx + 0];
+        mov r8, 0xEEEEEEEEEEEEEEEE;
+        cmp rdx, r8;
+        mov rax, 3;
+        jne elvw_cr_out;
+        xor rax, rax;
+      elvw_cr_out:
+        add rsp, 8;
+        ret
+      }
+    }
+
+  // Only a full-length reply carrying the request's id is read for its verdict.
+  pub let elvw_case_id_check : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Covers a grant, a dead client's reply (another id), a short reply and two refusing verdicts.",
+      block: {
+        sub rsp, 8;
+        mov rdi, 0x1D;
+        call elvw_write;
+        mov rdi, 0xFFFFEBA1;                 // ELVJ_APR
+        mov rsi, 0x1D;
+        mov rdx, 16;
+        call elvw_check;
+        cmp rax, 0;                          // ELV_OK
+        mov rax, 1;
+        jne elvw_ci_out;
+        mov rdi, 0xFFFFEBA1;
+        mov rsi, 0x1C;                       // another request's id
+        mov rdx, 16;
+        call elvw_check;
+        mov rcx, 0xFFFFE5E8;                 // ELV_ERR_STALE
+        cmp rax, rcx;
+        mov rax, 2;
+        jne elvw_ci_out;
+        mov rdi, 0xFFFFEBA1;
+        mov rsi, 0x1D;
+        mov rdx, 8;                          // the pre-id 8-byte reply
+        call elvw_check;
+        mov rcx, 0xFFFFE5E8;
+        cmp rax, rcx;
+        mov rax, 3;
+        jne elvw_ci_out;
+        mov rdi, 0xFFFFEBA0;                 // ELVJ_DENY
+        mov rsi, 0x1D;
+        mov rdx, 16;
+        call elvw_check;
+        mov rcx, 0xFFFFE5E7;                 // ELV_ERR_DENIED
+        cmp rax, rcx;
+        mov rax, 4;
+        jne elvw_ci_out;
+        mov rdi, 0xFFFFEBA3;                 // ELVJ_BAD_KIND
+        mov rsi, 0x1D;
+        mov rdx, 16;
+        call elvw_check;
+        mov rcx, 0xFFFFE5E7;
+        cmp rax, rcx;
+        mov rax, 5;
+        jne elvw_ci_out;
+        xor rax, rax;
+      elvw_ci_out:
+        add rsp, 8;
+        ret
+      }
+    }
+
+  // A request written with id 0 matches no reply, not even one echoing 0.
+  pub let elvw_case_zero_id : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "An unset id must not let any reply through.",
+      block: {
+        sub rsp, 8;
+        xor rdi, rdi;
+        call elvw_write;
+        mov rdi, 0xFFFFEBA1;
+        xor rsi, rsi;
+        mov rdx, 16;
+        call elvw_check;
+        mov rcx, 0xFFFFE5E8;                 // ELV_ERR_STALE
+        cmp rax, rcx;
+        mov rax, 1;
+        jne elvw_cz_out;
+        xor rax, rax;
+      elvw_cz_out:
+        add rsp, 8;
+        ret
+      }
+    }
+}
