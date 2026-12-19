@@ -31,13 +31,12 @@
 //       argument must be masked out; an oversized len must not leak
 //       above the u64).  pack_hdr(0, 0x100000000) MUST equal
 //       pack_hdr(0, 0) = 0x0101 (only op + ver set).
-//   6.  check_grant(reply_buf, requested=0x03) with granted=0x03 at
-//       reply_buf+8 -> ELVC_OK.  Equality is a subset of itself.
-//   7.  check_grant(reply_buf, requested=0x03) with granted=0x01 at
-//       reply_buf+8 -> ELVC_OK.  A strict subset.
-//   8.  check_grant(reply_buf, requested=0x03) with granted=0x07 at
-//       reply_buf+8 -> ELVC_ERR_GRANT_INVALID (0xFFFFEA03).  A grant
-//       exceeding the request (bit 2 was not requested) is refused.
+//   6.  check_grant(reply_buf, 0x03) with granted=0x03 at
+//       reply_buf+8 -> ELVC_OK: the kind asked.
+//   7.  check_grant(reply_buf, 0x1001) with granted=0x1000 ->
+//       ELVC_ERR_GRANT_INVALID: a neighbouring kind.
+//   8.  check_grant(reply_buf, 0x03) with granted=0x07 ->
+//       ELVC_ERR_GRANT_INVALID: another kind.
 //   9.  recv_reply(reply_ep=127, buf, timeout=0, req) -- bounded-recv
 //       timeout.  Endpoint 127 has never received a message in this
 //       boot, so endpoint_take_pending returns the PENDING_TAKE_EMPTY
@@ -97,7 +96,7 @@ module ElevateClientSendTest = structure {
   // atomically.
   pub let mut _ecsw_reply_buf : [u64; 4] = uninit @align(32)
 
-  // 32-byte REQ frame scratch for the request_ex_ctx call (unused --
+  // ELEVATE_REQ_FRAME_BYTES request scratch for the request_ex_ctx call (unused --
   // the ctx_buf==0 gate fires first -- but valid to pass a non-null
   // buffer so a future extension of the gate does not spurious-fault
   // this witness on a nested null-buffer refusal).
@@ -199,21 +198,23 @@ module ElevateClientSendTest = structure {
         jne ecsw_fail_stage;
 
         // ------------------------------------------------------------
-        // Stage 7: check_grant strict subset -> ELVC_OK.  granted=0x01
-        // is a subset of requested=0x03.
+        // Stage 7: check_grant on a neighbouring kind ->
+        // ELVC_ERR_GRANT_INVALID. granted=0x1000 is a subset of
+        // requested=0x1001's bits, and still another kind.
         // ------------------------------------------------------------
         mov rax, 7;
         lea rcx, [rip + _ecsw_stage];
         mov [rcx], rax;
 
         lea r10, [rip + _ecsw_reply_buf];
-        mov r11, 0x01;
+        mov r11, 0x1000;
         mov [r10 + 8], r11;
 
         lea rdi, [rip + _ecsw_reply_buf];
-        mov rsi, 0x03;
+        mov rsi, 0x1001;
         call elevate_client_check_grant;
-        cmp rax, 0;
+        mov r10, 0xFFFFEA03;             // ELVC_ERR_GRANT_INVALID
+        cmp rax, r10;
         jne ecsw_fail_stage;
 
         // ------------------------------------------------------------

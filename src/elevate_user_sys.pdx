@@ -1,0 +1,49 @@
+// src/elevate_user_sys.pdx -- the ring-3 client's syscalls. A module of their own, so an L1 test can
+// stand in for them (`--wrap` reaches only calls that cross an object).
+module ElevateUserSys = structure {
+
+  // Not pub: a tool linking this library has its own SYS_* names.
+  let SYS_IPC_RECV      : u64 = 40
+  let SYS_IPC_SEND      : u64 = 42
+  let SYS_CLOCK_READ_NS : u64 = 66
+
+  // elevate_user_ipc_send(cap_slot, hdr_va, payload_va, payload_len) -> 0 once delivered
+  //   Anything else (a small positive SYS_IPC_SEND_ERR_*, or a negative errno) left it undelivered.
+  pub let elevate_user_ipc_send : (u64, u64, u64, u64) -> u64 !{mem, sysreg} @{cap} =
+    fn (cap_slot: u64) (hdr_va: u64) (payload_va: u64) (payload_len: u64) -> unsafe {
+      effects: {mem, sysreg}, capabilities: {cap},
+      justification: "The syscall takes its fourth argument in r10, and the kernel refuses a length the header does not carry.",
+      block: {
+        mov r10, rcx;
+        mov rax, SYS_IPC_SEND;
+        syscall;
+        ret
+      }
+    }
+
+  // elevate_user_ipc_recv(cap_slot, hdr_va, payload_va, payload_max) -> payload_len or a negative errno
+  //   Blocks until a frame arrives; payload_len is the frame's, which may exceed what was copied.
+  pub let elevate_user_ipc_recv : (u64, u64, u64, u64) -> u64 !{mem, sysreg} @{cap, sched} =
+    fn (cap_slot: u64) (hdr_va: u64) (payload_va: u64) (payload_max: u64) -> unsafe {
+      effects: {mem, sysreg}, capabilities: {cap, sched},
+      justification: "The kernel parks the caller while the endpoint is empty; the syscall takes its fourth argument in r10.",
+      block: {
+        mov r10, rcx;
+        mov rax, SYS_IPC_RECV;
+        syscall;
+        ret
+      }
+    }
+
+  // elevate_user_clock_ns() -> ns since boot (monotonic)
+  pub let elevate_user_clock_ns : () -> u64 !{sysreg} @{} =
+    fn () -> unsafe {
+      effects: {sysreg}, capabilities: {},
+      justification: "A grant lapses on the kernel's clock, which ring 3 reads only through this syscall.",
+      block: {
+        mov rax, SYS_CLOCK_READ_NS;
+        syscall;
+        ret
+      }
+    }
+}

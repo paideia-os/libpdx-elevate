@@ -1,4 +1,4 @@
-// src/elevate_client_acquire.pdx -- libpdx-elevate.ENH-001 (paideia-os/libpdx-elevate#11)
+// src/kernel/elevate_client_acquire.pdx -- libpdx-elevate.ENH-001 (paideia-os/libpdx-elevate#11)
 //
 // elevate_client_acquire -- composed flow returning a grant HANDLE.
 //
@@ -110,8 +110,8 @@
 //       re-derivation; see that function's doc for why bind_expire's
 //       relative form would be wrong here).
 //   (5) elevate_client_cap_bind_grant(row_id, reply_buf[+8]) -- shadow
-//       the granted_caps so elevate_client_require can answer "does
-//       this handle still cover X" without a broker hop.
+//       the granted kind so elevate_client_require can answer "is
+//       this handle still for kind X" without a broker hop.
 //   (6) Return row_id.
 //
 // =============================================================================
@@ -143,7 +143,6 @@
 
 module ElevateClientAcquire = structure {
 
-  pub let ELCA_OK          : u64 = 0
   pub let ELCA_ERR_BAD_BUF : u64 = 0xFFFFEA50
 
   // LE.M2-hardening G9 (#52): distinct diagnostic for a null reply_buf.
@@ -207,12 +206,8 @@ module ElevateClientAcquire = structure {
   // whole point of these entry points is the inline-asm composed
   // flow, so demoting one function to a safe body to escape the cap
   // would be architecturally wrong. Instead we fold mint_ctx_buf's
-  // pointer INTO the ctx_buf at [+32]: ctx_buf grows from 4 words /
-  // 32 bytes (ENH-006 layout) to 5 words / 40 bytes. See the
-  // ELVC_CTX_*_OFF authoritative layout in elevate_client_send.pdx.
-  // _ex_j_ctx and _ex_r_ctx are UNCHANGED -- they never read [+32],
-  // so the extra slot is invisible to them; a caller composing only
-  // those two entry points may keep passing a 32-byte buffer.
+  // pointer INTO the ctx_buf at [+32]. See the ELVC_CTX_*_OFF
+  // layout in elevate_client_send.pdx; every ctx is ELVC_CTX_BYTES.
   //
   // Gate order (matches acquire's own layout):
   //   (1)  ctx_buf == 0        -> ELVC_ERR_BAD_CTX (from send module's
@@ -317,7 +312,7 @@ module ElevateClientAcquire = structure {
         cmp rax, 0;
         jne elca_aqc_out;
 
-        // ---- Step 5: shadow the granted_caps ----
+        // ---- Step 5: shadow the granted kind ----
         mov rdi, r12;
         mov rsi, [r15 + 8];
         call elevate_client_cap_bind_grant;
@@ -354,7 +349,7 @@ module ElevateClientAcquire = structure {
   pub let elevate_client_acquire : (u64, u64, u64, u64, u64, u64) -> u64 !{mem} @{boot, cap} =
     fn (caps: u64) (dur: u64) (req_buf: u64) (reply_ep_id: u64) (reply_buf: u64) (mint_ctx_buf: u64) -> unsafe {
       effects: {mem}, capabilities: {boot, cap},
-      justification: "libpdx-elevate.ENH-001 (#11) refactored at LE.M1-002 (#20) into a THIN WRAPPER over elevate_client_acquire_ctx (6-arg call): snapshots the three process-global mutables via _elevate_client_build_default_ctx into a stack-local 40-byte ctx buffer with explicit_timeout=0 (acquire always used timeout=0 internally, so a 0 explicit_timeout preserves the auto-select-fast/human policy), stores the caller's mint_ctx_buf pointer at [ctx+32] (the acquire-only 5th ctx slot), then delegates. Public 6-arg signature unchanged (no source break); byte-identical to the pre-refactor behaviour in the single-threaded-of-intent case (retry stats, journal records, cap grant, shadow binds all identical). Six callee-save pushes to preserve args across get_target_fp_lo + sub rsp, 40 for the 40-byte stack ctx at [rsp+0..+40). Total 88 bytes off entry rsp; entry rsp%16==8 -> (8-88) mod 16 == 0 (88 mod 16 == 8) -- pre-CALL rsp aligned for both _elevate_client_build_default_ctx and the 6-arg call to _acquire_ctx. _elevate_client_build_default_ctx writes 32 bytes (words 0..3); word 4 (the mint_ctx_buf slot) is populated inline here immediately after the build call, so the ctx is fully valid before _acquire_ctx is entered. Labels prefixed elca_aq_ (retained from pre-refactor for continuity; disjoint from elca_aqc_ which the ctx twin uses).",
+      justification: "A thin wrapper over elevate_client_acquire_ctx: the default ctx snapshots the process globals (target fp, key) with timeout 0, auto-select, and carries the caller's mint_ctx_buf in the acquire-only slot.",
       block: {
         push rbx;
         push r12;
@@ -362,7 +357,7 @@ module ElevateClientAcquire = structure {
         push r14;
         push r15;
         push rbp;
-        sub rsp, 40;                     // 40-byte ctx at [rsp+0..+40)
+        sub rsp, 56;                     // ELVC_CTX_BYTES ctx at [rsp+0], then a pad
 
         mov rbx, rdi;                    // caps
         mov r12, rsi;                    // dur
@@ -374,9 +369,7 @@ module ElevateClientAcquire = structure {
         // ---- Build a stack-local ctx snapshot from the globals. ----
         // acquire has always dispatched with timeout_ns=0 (auto-select
         // fast/human), so explicit_timeout=0 preserves that discipline.
-        // _elevate_client_build_default_ctx writes 32 bytes (words 0..3);
-        // word 4 is populated below.
-        lea rdi, [rsp + 0];              // ctx_buf_out (40-byte buffer)
+        lea rdi, [rsp + 0];              // ctx_buf_out
         xor rsi, rsi;                    // explicit_timeout_ns = 0
         call _elevate_client_build_default_ctx;
 
@@ -393,7 +386,7 @@ module ElevateClientAcquire = structure {
         call elevate_client_acquire_ctx;
         // rax carries the delegated return.
 
-        add rsp, 40;
+        add rsp, 56;
         pop rbp;
         pop r15;
         pop r14;

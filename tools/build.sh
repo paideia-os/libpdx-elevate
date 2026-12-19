@@ -55,10 +55,15 @@ mkdir -p "$BUILD_DIR"
 
 FAIL=0
 COUNT=0
-for pdx in src/*.pdx; do
+# src/*.pdx is the ring-3 client a tool links (build-out/*.o); src/kernel/ calls kernel-only symbols.
+# Every object is rebuilt, so a module that moved leaves no stale object behind.
+mkdir -p "$BUILD_DIR/kernel"
+rm -f "$BUILD_DIR"/*.o "$BUILD_DIR"/kernel/*.o
+for pdx in src/*.pdx src/kernel/*.pdx; do
     [ -f "$pdx" ] || continue
     COUNT=$((COUNT + 1))
-    obj="$BUILD_DIR/$(basename "$pdx" .pdx).o"
+    rel="${pdx#src/}"
+    obj="$BUILD_DIR/${rel%.pdx}.o"
     if ! "$PA" build --emit elf64 "$pdx" -o "$obj" 2>&1; then
         FAIL=$((FAIL + 1))
     fi

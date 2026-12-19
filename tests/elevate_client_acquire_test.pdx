@@ -100,8 +100,8 @@ module ElevateClientAcquireTest = structure {
   // reserved) so gate-3 (BAD_REPLY_BUF) can pass a non-null pointer.
   pub let mut _ecaw_reply_buf : [u64; 4] = uninit @align(32)
 
-  // 32-byte REQ frame scratch.
-  pub let mut _ecaw_req_buf : [u64; 4] = uninit @align(32)
+  // ELEVATE_REQ_FRAME_BYTES request scratch.
+  pub let mut _ecaw_req_buf : [u64; 5] = uninit @align(32)
 
   pub let ecaw_ok   : [u8; 32] = "LIBPDX-ELEVATE LE.M1 ACQUIRE OK\0"
   pub let ecaw_fail : [u8; 34] = "LIBPDX-ELEVATE LE.M1 ACQUIRE FAIL\0"

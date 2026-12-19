@@ -1,4 +1,4 @@
-// src/elevate_client_retry.pdx -- libpdx-elevate.M3-002 (paideia-os/libpdx-elevate#7)
+// src/kernel/elevate_client_retry.pdx -- libpdx-elevate.M3-002 (paideia-os/libpdx-elevate#7)
 //
 // Retry-with-backoff for transient broker unavailability.
 //
@@ -556,7 +556,7 @@ module ElevateClientRetry = structure {
   pub let elevate_client_request_ex_r : (u64, u64, u64, u64, u64, u64) -> u64 !{mem} @{boot} =
     fn (caps: u64) (dur: u64) (req_buf: u64) (reply_ep_id: u64) (reply_buf: u64) (timeout_ns: u64) -> unsafe {
       effects: {mem}, capabilities: {boot},
-      justification: "libpdx-elevate.M3-002 (#7) refactored at LE.M1-002 (#20) into a THIN WRAPPER over elevate_client_request_ex_r_ctx: snapshots the three process-global mutables via _elevate_client_build_default_ctx into a stack-local 32-byte ctx buffer, then delegates. Public signature unchanged (no source break). `timeout_ns` semantics preserved -- 0 auto-selects fast/human by policy classification, >0 uses directly -- because the ctx variant's own timeout-resolution block (elevate_client_request_ex_ctx's elcx_rx_have_timeout) substitutes the identical defaults for a 0 slot. Byte-identical to the pre-refactor behaviour in the single-threaded-of-intent case (retry stats, journal records, cap grant). Six callee-save pushes + sub rsp, 40 for a 32-byte stack ctx at [rsp+0..+32) and an 8-byte alignment pad at [rsp+32..+40); total 88 bytes off entry rsp, so pre-CALL rsp%16 == 0 -- aligned for both the build helper and _ex_r_ctx. Labels prefixed elcr_rx_ (retained from pre-refactor for continuity; disjoint from elcr_xc_ which the ctx twin uses).",
+      justification: "A thin wrapper over elevate_client_request_ex_r_ctx: the default ctx snapshots the process globals (target fp, key) into this frame, so concurrent callers never share one.",
       block: {
         push rbx;
         push r12;
@@ -564,7 +564,7 @@ module ElevateClientRetry = structure {
         push r14;
         push r15;
         push rbp;
-        sub rsp, 40;                     // 32-byte ctx at [rsp+0..+32) + 8-byte pad
+        sub rsp, 56;                     // ELVC_CTX_BYTES ctx at [rsp+0], then a pad
 
         mov rbx, rdi;                    // caps
         mov r12, rsi;                    // dur
@@ -588,7 +588,7 @@ module ElevateClientRetry = structure {
         call elevate_client_request_ex_r_ctx;
         // rax carries the delegated return.
 
-        add rsp, 40;
+        add rsp, 56;
         pop rbp;
         pop r15;
         pop r14;

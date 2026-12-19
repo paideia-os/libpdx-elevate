@@ -14,6 +14,12 @@ _No pending entries._
 
 ---
 
+## [3.0.0] — 2026-12-19
+
+- Split (paideia-os #2785, #2788): `src/*.pdx` is a ring-3 client over raw syscalls and seeded caps (`elevate_user_request/_require/_release`), `src/kernel/` the kernel-side set; `elevate_client_require` and `_check_grant` compare kinds for equality (`ELCA_ERR_WRONG_KIND`), and `request_ex` sends `elevate_client_set_key`'s key (`ELVC_CTX_KEY_OFF` for the ctx variants).
+
+---
+
 ## [2.0.0] — 2026-12-19
 
 - Requests use svc.elevate-broker's layout (kind, key, window, reserved, id; paideia-os #2781): `elevate_request_write_frame(buf, kind, key, window_ns, req_id)`; `elevate_client_recv_reply` takes `req_buf`, drops a reply whose id is not the request's (`elevate_request_reply_check`) and returns `ELVC_ERR_DENIED` for a refusing verdict.

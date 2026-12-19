@@ -1,4 +1,4 @@
-// src/elevate_client.pdx -- libpdx-elevate.M1-002 (paideia-os/libpdx-elevate#2)
+// src/kernel/elevate_client.pdx -- libpdx-elevate.M1-002 (paideia-os/libpdx-elevate#2)
 //
 // svc.elevate-broker binding + block-on-reply skeleton.
 //

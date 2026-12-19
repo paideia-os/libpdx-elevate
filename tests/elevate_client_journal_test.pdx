@@ -60,9 +60,9 @@ module ElevateClientJournalTest = structure {
   pub let mut _ecjw_stage : u64 = 0
   pub let mut _ecjw_seq1  : u64 = 0
 
-  // 32-byte REQ / reply-frame scratch for the request_ex_j call in
+  // ELEVATE_REQ_FRAME_BYTES request / reply scratch for the request_ex_j call in
   // stage 9.  Contents are not load-bearing; only NON-NULL address is.
-  pub let mut _ecjw_req_buf   : [u64; 4] = uninit @align(32)
+  pub let mut _ecjw_req_buf   : [u64; 5] = uninit @align(32)
   pub let mut _ecjw_reply_buf : [u64; 4] = uninit @align(32)
 
   pub let ecjw_ok   : [u8; 32] = "LIBPDX-ELEVATE LE.M1 JOURNAL OK\0"

@@ -97,7 +97,7 @@ module ElevateBrokerWitness = structure {
   // is load-bearing for this witness's gate-closed default path.
   pub let mut _ebkw_mint_ctx  : [u64; 5] = uninit @align(64)
   pub let mut _ebkw_reply_buf : [u64; 4] = uninit @align(32)
-  pub let mut _ebkw_req_buf   : [u64; 4] = uninit @align(32)
+  pub let mut _ebkw_req_buf   : [u64; 5] = uninit @align(32)
 
   // Size = byte length of the literal INCLUDING the trailing NUL.
   // "LIBPDX-ELEVATE M2-003 BROKER OK\0"   -> 32 bytes

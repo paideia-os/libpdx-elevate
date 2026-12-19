@@ -1,4 +1,4 @@
-// src/elevate_client_outcome.pdx -- libpdx-elevate.R90-XREPO.011.M1-006
+// src/kernel/elevate_client_outcome.pdx -- libpdx-elevate.R90-XREPO.011.M1-006
 //                                    (paideia-os/libpdx-elevate#18)
 //
 // Client-side ALLOW / DENY / TIMEOUT reconciliation.
@@ -67,7 +67,7 @@
 // the recv path emits for the actual DENY wire shape (an APR with
 // granted_caps == 0 arrives as ELVC_ERR_BAD_EXPIRE from
 // elevate_client_recv_reply's expire_ns > 0 gate; an APR whose
-// granted mask is not a subset of the requested caps arrives as
+// granted kind is not the kind asked arrives as
 // ELVC_ERR_GRANT_INVALID; a non-APR op arrives as ELVC_ERR_BAD_REPLY).
 // The classifier does not need to enumerate them: every non-OK,
 // non-TIMEOUT status collapses to DENY.  If a future broker adds a

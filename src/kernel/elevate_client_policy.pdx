@@ -1,4 +1,4 @@
-// src/elevate_client_policy.pdx -- libpdx-elevate.M2-001 (paideia-os/libpdx-elevate#3)
+// src/kernel/elevate_client_policy.pdx -- libpdx-elevate.M2-001 (paideia-os/libpdx-elevate#3)
 //
 // Client-side auto-approve policy: consult elevate_policy before human hop.
 //

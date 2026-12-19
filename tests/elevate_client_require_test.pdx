@@ -1,6 +1,6 @@
 // tests/elevate_client_require_test.pdx -- libpdx-elevate.ENH-002 (paideia-os/libpdx-elevate#13)
 //
-// Per-op re-assert -- freshness + caps-subset, no broker hop.
+// Per-op re-assert -- freshness + kind equality, no broker hop.
 //
 // =============================================================================
 // SCOPE
@@ -8,7 +8,7 @@
 //
 // Boot witness for src/elevate_client_require.pdx. The load-bearing
 // claim: a caller holding a row_id handle from elevate_client_acquire
-// cannot use it for an op whose caps exceed what was granted, and
+// cannot use it for a kind other than the one granted, and
 // cannot use it past its deadline, without a broker round-trip on
 // every check.
 //
@@ -20,9 +20,9 @@
 // elevate_client_require reads in production, just populated by hand.
 //
 // Stages:
-//   (a) row 0: live deadline, granted = 0x03. require(needed=0x01)
-//       -> ELCA_OK (subset). require(needed=0x05) -> ELCA_ERR_
-//       CAPS_INSUFFICIENT (0x05 is NOT a subset of 0x03).
+//   (a) row 0: live deadline, granted R_ELEVATE_BROKER (0x1001).
+//       require(0x1001) -> ELCA_OK; require(0x1000), the neighbouring
+//       kind a bitwise subset test would pass -> ELCA_ERR_WRONG_KIND.
 //   (b) row 1: live deadline, grant never bound (bind_grant skipped)
 //       -> require -> ELCC_ERR_NO_GRANT passthrough.
 //   (c) row 2: no deadline ever bound -> require -> ELCC_ERR_NO_
@@ -95,8 +95,8 @@ module ElevateClientRequireTest = structure {
         jne ecqw_fail_stage;
 
         // ------------------------------------------------------------
-        // Stage 2: row 0 -- live deadline (60s), granted = 0x03.
-        // require(needed=0x01) -> ELCA_OK.
+        // Stage 2: row 0 -- live deadline (60s), granted 0x1001.
+        // require(0x1001) -> ELCA_OK.
         // ------------------------------------------------------------
         mov rax, 2;
         lea rcx, [rip + _ecqw_stage];
@@ -109,13 +109,13 @@ module ElevateClientRequireTest = structure {
         jne ecqw_fail_stage;
 
         xor rdi, rdi;                    // row = 0
-        mov rsi, 0x03;                   // granted_caps
+        mov rsi, 0x1001;                 // granted kind
         call elevate_client_cap_bind_grant;
         cmp rax, 0;
         jne ecqw_fail_stage;
 
         xor rdi, rdi;                    // row = 0
-        mov rsi, 0x01;                   // needed = subset of 0x03
+        mov rsi, 0x1001;                 // the granted kind
         call elevate_client_require;
         cmp rax, 0;                      // ELCA_OK
         jne ecqw_fail_stage;
@@ -126,21 +126,21 @@ module ElevateClientRequireTest = structure {
         jne ecqw_fail_stage;
 
         // ------------------------------------------------------------
-        // Stage 3: same row 0, needed=0x05 -- NOT a subset of 0x03 ->
-        // ELCA_ERR_CAPS_INSUFFICIENT.
+        // Stage 3: same row 0, kind 0x1000 -- a subset of 0x1001's
+        // bits, still another kind -> ELCA_ERR_WRONG_KIND.
         // ------------------------------------------------------------
         mov rax, 3;
         lea rcx, [rip + _ecqw_stage];
         mov [rcx], rax;
 
         xor rdi, rdi;                    // row = 0
-        mov rsi, 0x05;
+        mov rsi, 0x1000;
         call elevate_client_require;
-        mov r10, 0xFFFFEA61;             // ELCA_ERR_CAPS_INSUFFICIENT
+        mov r10, 0xFFFFEA61;             // ELCA_ERR_WRONG_KIND
         cmp rax, r10;
         jne ecqw_fail_stage;
 
-        mov rdi, 3;                      // ELCA_ST_INSUFFICIENT
+        mov rdi, 3;                      // ELCA_ST_WRONG_KIND
         call elevate_client_require_stat;
         cmp rax, 1;
         jne ecqw_fail_stage;
@@ -229,7 +229,7 @@ module ElevateClientRequireTest = structure {
       ecqw_stage7_ok:
         // ------------------------------------------------------------
         // Stage 8 (ENH-004, #16): require_j on row 0 (still live +
-        // granted 0x03 from stage 2) -> ELCA_OK, and the per-op
+        // granted 0x1001 from stage 2) -> ELCA_OK, and the per-op
         // journal write actually landed (ELVJ_ST_OP_WRITES == 1).
         // ------------------------------------------------------------
         mov rax, 8;
@@ -238,7 +238,7 @@ module ElevateClientRequireTest = structure {
 
         mov rdi, 0xABCD;                 // actor_fp_lo
         xor rsi, rsi;                    // row = 0
-        mov rdx, 0x01;                   // needed = subset of 0x03
+        mov rdx, 0x1001;                 // the granted kind
         call elevate_client_require_j;
         cmp rax, 0;                      // ELCA_OK
         jne ecqw_fail_stage;

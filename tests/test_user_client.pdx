@@ -1,0 +1,821 @@
+// L1 for the ring-3 client (src/elevate_user.pdx) against stand-ins for its syscalls. The send stand-in
+// refuses what the kernel refuses (a null header, or a length the header does not carry); the recv
+// stand-in answers as paideia-os src/user/elevate_broker/policy.pdx's elvbd_serve does, with one ALLOW
+// and one DENY kind, after _tuc_junk frames that are no reply and _tuc_stale replies to another id.
+// Each case returns 0, or the number of the check that failed.
+// host-test: wrap elevate_user_ipc_send elevate_user_ipc_recv elevate_user_clock_ns
+
+module TestUserClient = structure {
+
+  // mv's seed: a send cap (slot 22) on the broker's endpoint 16, a receive cap (slot 23) on endpoint 28.
+  pub let _tuc_seed : [u64; 4] = [
+    0x0000000A00050016,
+    0x0000000000000010,
+    0x0000000900050017,
+    0x000000000001001C
+  ]
+  // A send cap on endpoint 17: the request would reach another service.
+  pub let _tuc_seed_other_ep : [u64; 4] = [
+    0x0000000A00050016,
+    0x0000000000000011,
+    0x0000000900050017,
+    0x000000000001001C
+  ]
+  // A reply entry that only sends.
+  pub let _tuc_seed_no_recv : [u64; 4] = [
+    0x0000000A00050016,
+    0x0000000000000010,
+    0x0000000900050017,
+    0x000000000000001C
+  ]
+
+  pub let mut _tuc_grant   : [u64; 3] = uninit @align(8)
+  pub let mut _tuc_args    : [u64; 4] = uninit @align(8)   // the send's slot, header, payload, length
+  pub let mut _tuc_hdr     : u64      = uninit @align(8)   // the header the send carried
+  pub let mut _tuc_req     : [u64; 5] = uninit @align(8)   // and the request
+  pub let mut _tuc_rargs   : [u64; 4] = uninit @align(8)   // the last recv's slot, header, payload, max
+  pub let mut _tuc_sends   : u64 = uninit @align(8)
+  pub let mut _tuc_recvs   : u64 = uninit @align(8)
+  pub let mut _tuc_send_rc : u64 = uninit @align(8)        // what a well-formed send returns
+  pub let mut _tuc_recv_rc : u64 = uninit @align(8)        // 0, or the errno recv returns instead of a frame
+  pub let mut _tuc_allow   : u64 = uninit @align(8)        // the stand-in broker's one ALLOW kind
+  pub let mut _tuc_deny    : u64 = uninit @align(8)        // and its one DENY kind; any other has no row
+  pub let mut _tuc_stale   : u64 = uninit @align(8)        // replies to another id still to come
+  pub let mut _tuc_junk    : u64 = uninit @align(8)        // frames that are no reply still to come
+  pub let mut _tuc_clock   : u64 = uninit @align(8)
+
+  pub let __wrap_elevate_user_ipc_send : (u64, u64, u64, u64) -> u64 !{mem} @{} =
+    fn (cap_slot: u64) (hdr_va: u64) (payload_va: u64) (payload_len: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Records the send and a copy of what it carried, since the request lives on the client's stack; refuses a header the kernel would refuse.",
+      block: {
+        lea r11, [rip + _tuc_args];
+        mov [r11 + 0], rdi;
+        mov [r11 + 8], rsi;
+        mov [r11 + 16], rdx;
+        mov [r11 + 24], rcx;
+        mov rax, [rip + _tuc_sends];
+        add rax, 1;
+        mov [rip + _tuc_sends], rax;
+        cmp rsi, 0;
+        je  tuc_send_efault;
+        mov rax, [rsi];
+        mov [rip + _tuc_hdr], rax;
+        lea r8, [rip + _tuc_req];
+        mov r9, [rdx + 0];
+        mov [r8 + 0], r9;
+        mov r9, [rdx + 8];
+        mov [r8 + 8], r9;
+        mov r9, [rdx + 16];
+        mov [r8 + 16], r9;
+        mov r9, [rdx + 24];
+        mov [r8 + 24], r9;
+        mov r9, [rdx + 32];
+        mov [r8 + 32], r9;
+        shr rax, 32;
+        cmp rax, rcx;
+        jne tuc_send_badmsg;
+        mov rax, [rip + _tuc_send_rc];
+        ret;
+      tuc_send_efault:
+        mov rax, 0xFFFFFFFFFFFFFFF2;             // -EFAULT
+        ret;
+      tuc_send_badmsg:
+        mov rax, 0xFFFFFFFFFFFFFFB6;             // -EBADMSG
+        ret
+      }
+    }
+
+  pub let __wrap_elevate_user_ipc_recv : (u64, u64, u64, u64) -> u64 !{mem} @{} =
+    fn (cap_slot: u64) (hdr_va: u64) (payload_va: u64) (payload_max: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Replies like elvbd_serve: the request header with the reply bit and length 16, then the verdict and the id. Junk and stale frames carry ELVJ_APR, so taking one would grant.",
+      block: {
+        lea r11, [rip + _tuc_rargs];
+        mov [r11 + 0], rdi;
+        mov [r11 + 8], rsi;
+        mov [r11 + 16], rdx;
+        mov [r11 + 24], rcx;
+        mov rax, [rip + _tuc_recvs];
+        add rax, 1;
+        mov [rip + _tuc_recvs], rax;
+        mov rax, [rip + _tuc_recv_rc];
+        cmp rax, 0;
+        jne tuc_recv_out;
+        mov rax, [rip + _tuc_hdr];
+        shl rax, 32;
+        shr rax, 32;
+        or  rax, 0x80;                           // FRAME_OP_REPLY_BIT
+        mov r8, 16;                              // ELVBD_REPLY_BYTES
+        shl r8, 32;
+        or  rax, r8;
+        mov [rsi], rax;
+        lea r10, [rip + _tuc_req];
+        mov r9, [r10 + 32];                      // ELVBD_REQ_ID
+        mov [rdx + 8], r9;
+
+        mov rax, [rip + _tuc_junk];
+        cmp rax, 0;
+        je  tuc_recv_stale;
+        sub rax, 1;
+        mov [rip + _tuc_junk], rax;
+        mov rax, [rsi];
+        shr rax, 8;
+        shl rax, 8;
+        or  rax, 0x03;                           // ELV_OP_EXP: no reply to a request
+        mov [rsi], rax;
+        mov rax, 0xFFFFEBA1;                     // ELVJ_APR
+        jmp tuc_recv_put;
+
+      tuc_recv_stale:
+        mov rax, [rip + _tuc_stale];
+        cmp rax, 0;
+        je  tuc_recv_judge;
+        sub rax, 1;
+        mov [rip + _tuc_stale], rax;
+        add r9, 1;
+        mov [rdx + 8], r9;                       // another request's id
+        mov rax, 0xFFFFEBA1;                     // ELVJ_APR
+        jmp tuc_recv_put;
+
+      tuc_recv_judge:
+        mov rax, 0xFFFFEBA2;                     // ELVJ_BAD_REQ
+        lea r11, [rip + _tuc_args];
+        mov r8, [r11 + 24];
+        cmp r8, 40;                              // ELVBD_REQ_BYTES
+        jne tuc_recv_put;
+        mov r8, [r10 + 24];
+        cmp r8, 0;                               // ELVBD_REQ_RSV
+        jne tuc_recv_put;
+        mov r8, [r10 + 0];                       // ELVBD_REQ_KIND
+        mov rax, 0xFFFFEBA1;                     // ELVJ_APR
+        mov r9, [rip + _tuc_allow];
+        cmp r8, r9;
+        je  tuc_recv_put;
+        mov rax, 0xFFFFEBA0;                     // ELVJ_DENY
+        mov r9, [rip + _tuc_deny];
+        cmp r8, r9;
+        je  tuc_recv_put;
+        mov rax, 0xFFFFEBA3;                     // ELVJ_BAD_KIND
+      tuc_recv_put:
+        mov [rdx], rax;
+        mov rax, 16;
+      tuc_recv_out:
+        ret
+      }
+    }
+
+  pub let __wrap_elevate_user_clock_ns : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "The case sets the clock, so a grant's expiry is exact.",
+      block: {
+        mov rax, [rip + _tuc_clock];
+        ret
+      }
+    }
+
+  // tuc_arm(send_rc, allow, deny): fresh counters, clock 1000, and a grant and copy left non-zero.
+  pub let tuc_arm : (u64, u64, u64) -> () !{mem} @{} =
+    fn (send_rc: u64) (allow: u64) (deny: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Each case starts cold; a grant word the client forgets to clear, or a request word it forgets to send, shows.",
+      block: {
+        mov [rip + _tuc_send_rc], rdi;
+        mov [rip + _tuc_allow], rsi;
+        mov [rip + _tuc_deny], rdx;
+        xor rax, rax;
+        mov [rip + _tuc_sends], rax;
+        mov [rip + _tuc_recvs], rax;
+        mov [rip + _tuc_recv_rc], rax;
+        mov [rip + _tuc_stale], rax;
+        mov [rip + _tuc_junk], rax;
+        mov rax, 1000;
+        mov [rip + _tuc_clock], rax;
+        mov rax, 0xFFFFFFFFFFFFFFFF;
+        mov [rip + _tuc_hdr], rax;
+        lea r8, [rip + _tuc_req];
+        mov [r8 + 0], rax;
+        mov [r8 + 8], rax;
+        mov [r8 + 16], rax;
+        mov [r8 + 24], rax;
+        mov [r8 + 32], rax;
+        lea r8, [rip + _tuc_grant];
+        mov [r8 + 0], rax;
+        mov [r8 + 8], rax;
+        mov [r8 + 16], rax;
+        ret
+      }
+    }
+
+  // tuc_req(seed, window_ns) -> elevate_user_request(R_USER_SIGN, key 0x5A5A, window_ns, seed, _tuc_grant)
+  pub let tuc_req : (u64, u64) -> u64 !{mem, sysreg} @{cap, sched} =
+    fn (seed: u64) (window_ns: u64) -> unsafe {
+      effects: {mem, sysreg}, capabilities: {cap, sched},
+      justification: "The keyed kind, so every request word is non-zero.",
+      block: {
+        sub rsp, 8;
+        mov rcx, rdi;
+        mov rdx, rsi;
+        mov rdi, 0x1004;                         // R_USER_SIGN
+        mov rsi, 0x5A5A;
+        lea r8, [rip + _tuc_grant];
+        call elevate_user_request;
+        add rsp, 8;
+        ret
+      }
+    }
+
+  // tuc_run(want, recvs) -> 0 when a 60 s request on _tuc_seed returned want after recvs waits; 1 or 2 if not.
+  pub let tuc_run : (u64, u64) -> u64 !{mem, sysreg} @{cap, sched} =
+    fn (want: u64) (recvs: u64) -> unsafe {
+      effects: {mem, sysreg}, capabilities: {cap, sched},
+      justification: "rbx and r12 keep the expectations across the request.",
+      block: {
+        push rbx;
+        push r12;
+        sub rsp, 8;
+        mov rbx, rdi;
+        mov r12, rsi;
+        lea rdi, [rip + _tuc_seed];
+        mov rsi, 60000000000;
+        call tuc_req;
+        cmp rax, rbx;
+        mov rax, 1;                              // mov keeps the flags
+        jne tuc_run_out;
+        mov rcx, [rip + _tuc_recvs];
+        cmp rcx, r12;
+        mov rax, 2;
+        jne tuc_run_out;
+        xor rax, rax;
+      tuc_run_out:
+        add rsp, 8;
+        pop r12;
+        pop rbx;
+        ret
+      }
+    }
+
+  // tuc_no_grant() -> 0 when every grant word is 0, else 1
+  pub let tuc_no_grant : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "A refused request must leave nothing a later require could pass.",
+      block: {
+        lea r8, [rip + _tuc_grant];
+        mov rax, [r8 + 0];
+        or  rax, [r8 + 8];
+        or  rax, [r8 + 16];
+        cmp rax, 0;
+        mov rax, 0;
+        je  tuc_ng_out;
+        mov rax, 1;
+      tuc_ng_out:
+        ret
+      }
+    }
+
+  pub let elevate_user_case_grant : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "The stand-in grants only a 40-byte request whose kind is the ALLOW row, so a grant proves the layout policy.pdx reads; the send and the wait use the seeded slots.",
+      block: {
+        sub rsp, 8;
+        xor rdi, rdi;
+        mov rsi, 0x1004;
+        mov rdx, 0x1001;
+        call tuc_arm;
+        xor rdi, rdi;                            // ELVU_OK
+        mov rsi, 1;
+        call tuc_run;
+        cmp rax, 0;
+        jne tuc_gr_out;
+
+        lea r11, [rip + _tuc_args];
+        mov rax, 3;
+        mov rcx, [r11 + 0];
+        cmp rcx, 22;                             // the seeded send slot
+        jne tuc_gr_out;
+        mov rax, 4;
+        mov rcx, [rip + _tuc_hdr];
+        mov rdx, rcx;
+        shl rcx, 32;
+        shr rcx, 32;
+        cmp rcx, 0x1C0101;                       // reply endpoint 28, version 1, ELV_OP_REQ
+        jne tuc_gr_out;
+        mov rax, 5;
+        shr rdx, 32;
+        cmp rdx, 40;                             // the header carries the request's length
+        jne tuc_gr_out;
+        mov rax, 6;
+        mov rcx, [r11 + 24];
+        cmp rcx, 40;                             // and so does the send
+        jne tuc_gr_out;
+
+        lea r8, [rip + _tuc_req];
+        mov rax, 7;
+        mov rcx, [r8 + 0];
+        cmp rcx, 0x1004;                         // kind
+        jne tuc_gr_out;
+        mov rax, 8;
+        mov rcx, [r8 + 8];
+        cmp rcx, 0x5A5A;                         // the key reaches the broker
+        jne tuc_gr_out;
+        mov rax, 9;
+        mov rcx, [r8 + 16];
+        mov r9, 60000000000;
+        cmp rcx, r9;                             // window
+        jne tuc_gr_out;
+        mov rax, 10;
+        mov rcx, [r8 + 24];
+        cmp rcx, 0;                              // reserved
+        jne tuc_gr_out;
+        mov rax, 11;
+        mov rcx, [r8 + 32];
+        cmp rcx, 0;                              // the id: never 0,
+        je  tuc_gr_out;
+        mov r9, 0xFFFFFFFFFFFFFFFF;
+        cmp rcx, r9;                             // and not tuc_arm's fill
+        je  tuc_gr_out;
+
+        lea r11, [rip + _tuc_rargs];
+        mov rax, 12;
+        mov rcx, [r11 + 0];
+        cmp rcx, 23;                             // the seeded reply slot
+        jne tuc_gr_out;
+        mov rax, 13;
+        mov rcx, [r11 + 24];
+        cmp rcx, 16;                             // ELEVATE_REP_BYTES
+        jne tuc_gr_out;
+
+        lea r8, [rip + _tuc_grant];
+        mov rax, 14;
+        mov rcx, [r8 + 0];
+        cmp rcx, 0x1004;
+        jne tuc_gr_out;
+        mov rax, 15;
+        mov rcx, [r8 + 8];
+        cmp rcx, 0x5A5A;
+        jne tuc_gr_out;
+        mov rax, 16;
+        mov rcx, [r8 + 16];
+        mov r9, 60000001000;                     // the clock plus the window
+        cmp rcx, r9;
+        jne tuc_gr_out;
+        xor rax, rax;
+      tuc_gr_out:
+        add rsp, 8;
+        ret
+      }
+    }
+
+  pub let elevate_user_case_denied : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "With policy.pdx's own rows, which allow R_ELEVATE_BROKER and deny R_USER_SIGN, the request is denied after one wait and leaves no grant.",
+      block: {
+        sub rsp, 8;
+        xor rdi, rdi;
+        mov rsi, 0x1001;
+        mov rdx, 0x1004;
+        call tuc_arm;
+        mov rdi, ELVU_ERR_DENIED;
+        mov rsi, 1;
+        call tuc_run;
+        cmp rax, 0;
+        jne tuc_dn_out;
+        call tuc_no_grant;
+        cmp rax, 0;
+        mov rax, 3;
+        jne tuc_dn_out;
+        xor rax, rax;
+      tuc_dn_out:
+        add rsp, 8;
+        ret
+      }
+    }
+
+  pub let elevate_user_case_bad_kind : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "A kind with no row is a request the broker could not judge, not a denial.",
+      block: {
+        sub rsp, 8;
+        xor rdi, rdi;
+        mov rsi, 0x1001;
+        mov rdx, 0x1003;
+        call tuc_arm;
+        mov rdi, ELVU_ERR_BAD_REQUEST;
+        mov rsi, 1;
+        call tuc_run;
+        add rsp, 8;
+        ret
+      }
+    }
+
+  pub let elevate_user_case_stale_then_denied : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "A grant to another id is dropped; the next reply names this request and denies it.",
+      block: {
+        sub rsp, 8;
+        xor rdi, rdi;
+        mov rsi, 0x1001;
+        mov rdx, 0x1004;
+        call tuc_arm;
+        mov rax, 1;
+        mov [rip + _tuc_stale], rax;
+        mov rdi, ELVU_ERR_DENIED;
+        mov rsi, 2;
+        call tuc_run;
+        cmp rax, 0;
+        jne tuc_sd_out;
+        call tuc_no_grant;
+        cmp rax, 0;
+        mov rax, 3;
+        jne tuc_sd_out;
+        xor rax, rax;
+      tuc_sd_out:
+        add rsp, 8;
+        ret
+      }
+    }
+
+  pub let elevate_user_case_not_a_reply : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "A frame that is no reply to a request is dropped even when it carries this id and a grant.",
+      block: {
+        sub rsp, 8;
+        xor rdi, rdi;
+        mov rsi, 0x1001;
+        mov rdx, 0x1004;
+        call tuc_arm;
+        mov rax, 1;
+        mov [rip + _tuc_junk], rax;
+        mov rdi, ELVU_ERR_DENIED;
+        mov rsi, 2;
+        call tuc_run;
+        add rsp, 8;
+        ret
+      }
+    }
+
+  pub let elevate_user_case_stale_bounded : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Replies that never name this request end the wait after ELVU_RECVS_MAX reads, with no grant.",
+      block: {
+        sub rsp, 8;
+        xor rdi, rdi;
+        mov rsi, 0x1004;
+        mov rdx, 0x1001;
+        call tuc_arm;
+        mov rax, 100;
+        mov [rip + _tuc_stale], rax;
+        mov rdi, ELVU_ERR_RECV;
+        mov rsi, 4;                              // ELVU_RECVS_MAX
+        call tuc_run;
+        cmp rax, 0;
+        jne tuc_sb_out;
+        call tuc_no_grant;
+        cmp rax, 0;
+        mov rax, 3;
+        jne tuc_sb_out;
+        xor rax, rax;
+      tuc_sb_out:
+        add rsp, 8;
+        ret
+      }
+    }
+
+  pub let elevate_user_case_send_fail : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "A busy endpoint returns a small positive code: nothing was delivered, so there is no wait.",
+      block: {
+        sub rsp, 8;
+        mov rdi, 1;                              // SYS_IPC_SEND_ERR_EAGAIN
+        mov rsi, 0x1004;
+        mov rdx, 0x1001;
+        call tuc_arm;
+        mov rdi, ELVU_ERR_SEND;
+        xor rsi, rsi;
+        call tuc_run;
+        add rsp, 8;
+        ret
+      }
+    }
+
+  pub let elevate_user_case_recv_fail : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "A wait that fails reads no verdict, so it is neither a grant nor a denial.",
+      block: {
+        sub rsp, 8;
+        xor rdi, rdi;
+        mov rsi, 0x1004;
+        mov rdx, 0x1001;
+        call tuc_arm;
+        mov rax, 0xFFFFFFFFFFFFFFF7;             // -EBADF
+        mov [rip + _tuc_recv_rc], rax;
+        mov rdi, ELVU_ERR_RECV;
+        mov rsi, 1;
+        call tuc_run;
+        add rsp, 8;
+        ret
+      }
+    }
+
+  pub let elevate_user_case_bad_seed : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "A seed that sends anywhere but the broker, or cannot receive the reply, sends nothing.",
+      block: {
+        sub rsp, 8;
+        xor rdi, rdi;
+        mov rsi, 0x1004;
+        mov rdx, 0x1001;
+        call tuc_arm;
+        lea rdi, [rip + _tuc_seed_other_ep];
+        mov rsi, 60000000000;
+        call tuc_req;
+        mov rcx, rax;
+        mov rax, 1;
+        mov r9, ELVU_ERR_BAD_SEED;
+        cmp rcx, r9;
+        jne tuc_bs_out;
+        lea rdi, [rip + _tuc_seed_no_recv];
+        mov rsi, 60000000000;
+        call tuc_req;
+        mov rcx, rax;
+        mov rax, 2;
+        mov r9, ELVU_ERR_BAD_SEED;
+        cmp rcx, r9;
+        jne tuc_bs_out;
+        mov rax, 3;
+        mov rcx, [rip + _tuc_sends];
+        cmp rcx, 0;
+        jne tuc_bs_out;
+        call tuc_no_grant;
+        cmp rax, 0;
+        mov rax, 4;
+        jne tuc_bs_out;
+        xor rax, rax;
+      tuc_bs_out:
+        add rsp, 8;
+        ret
+      }
+    }
+
+  pub let elevate_user_case_bad_window : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "A window outside ElevateChannel's range is refused before anything is sent.",
+      block: {
+        sub rsp, 8;
+        xor rdi, rdi;
+        mov rsi, 0x1004;
+        mov rdx, 0x1001;
+        call tuc_arm;
+        lea rdi, [rip + _tuc_seed];
+        xor rsi, rsi;
+        call tuc_req;
+        mov rcx, rax;
+        mov rax, 1;
+        mov r9, ELV_ERR_BAD_DUR;
+        cmp rcx, r9;
+        jne tuc_bw_out;
+        mov rax, 2;
+        mov rcx, [rip + _tuc_sends];
+        cmp rcx, 0;
+        jne tuc_bw_out;
+        call tuc_no_grant;
+        cmp rax, 0;
+        mov rax, 3;
+        jne tuc_bw_out;
+        xor rax, rax;
+      tuc_bw_out:
+        add rsp, 8;
+        ret
+      }
+    }
+
+  pub let elevate_user_case_null : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "A missing seed or grant record is refused before anything is sent.",
+      block: {
+        sub rsp, 8;
+        xor rdi, rdi;
+        mov rsi, 0x1004;
+        mov rdx, 0x1001;
+        call tuc_arm;
+        xor rdi, rdi;                            // no seed
+        mov rsi, 60000000000;
+        call tuc_req;
+        mov rcx, rax;
+        mov rax, 1;
+        mov r9, ELVU_ERR_BAD_BUF;
+        cmp rcx, r9;
+        jne tuc_nl_out;
+        mov rdi, 0x1004;
+        mov rsi, 0x5A5A;
+        mov rdx, 60000000000;
+        lea rcx, [rip + _tuc_seed];
+        xor r8, r8;                              // no grant record
+        call elevate_user_request;
+        mov rcx, rax;
+        mov rax, 2;
+        mov r9, ELVU_ERR_BAD_BUF;
+        cmp rcx, r9;
+        jne tuc_nl_out;
+        mov rax, 3;
+        mov rcx, [rip + _tuc_sends];
+        cmp rcx, 0;
+        jne tuc_nl_out;
+        xor rax, rax;
+      tuc_nl_out:
+        add rsp, 8;
+        ret
+      }
+    }
+
+  // tuc_hold(kind, key, expire): _tuc_grant holds that grant.
+  pub let tuc_hold : (u64, u64, u64) -> () !{mem} @{} =
+    fn (kind: u64) (key: u64) (expire: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Sets a grant directly, as elevate_user_request leaves one.",
+      block: {
+        lea r8, [rip + _tuc_grant];
+        mov [r8 + 0], rdi;
+        mov [r8 + 8], rsi;
+        mov [r8 + 16], rdx;
+        ret
+      }
+    }
+
+  // tuc_require(kind, key, want) -> 0 when elevate_user_require(_tuc_grant, kind, key) returned want, else 1
+  pub let tuc_require : (u64, u64, u64) -> u64 !{mem, sysreg} @{} =
+    fn (kind: u64) (key: u64) (want: u64) -> unsafe {
+      effects: {mem, sysreg}, capabilities: {},
+      justification: "rbx keeps the expectation across the check.",
+      block: {
+        push rbx;
+        mov rbx, rdx;
+        mov rdx, rsi;
+        mov rsi, rdi;
+        lea rdi, [rip + _tuc_grant];
+        call elevate_user_require;
+        cmp rax, rbx;
+        mov rax, 0;
+        je  tuc_rq_out;
+        mov rax, 1;
+      tuc_rq_out:
+        pop rbx;
+        ret
+      }
+    }
+
+  pub let elevate_user_case_require_kind : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Kinds are policy rows, not masks: 0x1000 is a subset of 0x1001's bits and still refused, as are a superset, kind 0 and another key.",
+      block: {
+        sub rsp, 8;
+        mov rax, 1000;
+        mov [rip + _tuc_clock], rax;
+        mov rdi, 0x1001;                         // R_ELEVATE_BROKER
+        mov rsi, 0x77;
+        mov rdx, 5000;
+        call tuc_hold;
+
+        mov rdi, 0x1001;
+        mov rsi, 0x77;
+        xor rdx, rdx;                            // ELVU_OK
+        call tuc_require;
+        cmp rax, 0;
+        mov rax, 1;
+        jne tuc_rk_out;
+
+        mov rdi, 0x1000;                         // the neighbouring kind
+        mov rsi, 0x77;
+        mov rdx, ELVU_ERR_WRONG_KIND;
+        call tuc_require;
+        cmp rax, 0;
+        mov rax, 2;
+        jne tuc_rk_out;
+
+        mov rdi, 0x1003;
+        mov rsi, 0x77;
+        mov rdx, ELVU_ERR_WRONG_KIND;
+        call tuc_require;
+        cmp rax, 0;
+        mov rax, 3;
+        jne tuc_rk_out;
+
+        xor rdi, rdi;
+        mov rsi, 0x77;
+        mov rdx, ELVU_ERR_WRONG_KIND;
+        call tuc_require;
+        cmp rax, 0;
+        mov rax, 4;
+        jne tuc_rk_out;
+
+        mov rdi, 0x1001;
+        mov rsi, 0x78;
+        mov rdx, ELVU_ERR_WRONG_KEY;
+        call tuc_require;
+        cmp rax, 0;
+        mov rax, 5;
+        jne tuc_rk_out;
+
+        mov rax, 6;
+        mov rcx, [rip + _tuc_grant];
+        cmp rcx, 0x1001;                         // a refusal leaves the grant
+        jne tuc_rk_out;
+        xor rax, rax;
+      tuc_rk_out:
+        add rsp, 8;
+        ret
+      }
+    }
+
+  pub let elevate_user_case_require_lapsed : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "At its expiry a grant is refused and cleared, so it stays refused.",
+      block: {
+        sub rsp, 8;
+        mov rax, 5000;
+        mov [rip + _tuc_clock], rax;
+        mov rdi, 0x1001;
+        mov rsi, 0x77;
+        mov rdx, 5000;
+        call tuc_hold;
+
+        mov rdi, 0x1001;
+        mov rsi, 0x77;
+        mov rdx, ELVU_ERR_EXPIRED;
+        call tuc_require;
+        cmp rax, 0;
+        mov rax, 1;
+        jne tuc_rl_out;
+        call tuc_no_grant;
+        cmp rax, 0;
+        mov rax, 2;
+        jne tuc_rl_out;
+        mov rdi, 0x1001;
+        mov rsi, 0x77;
+        mov rdx, ELVU_ERR_NO_GRANT;
+        call tuc_require;
+        cmp rax, 0;
+        mov rax, 3;
+        jne tuc_rl_out;
+        xor rax, rax;
+      tuc_rl_out:
+        add rsp, 8;
+        ret
+      }
+    }
+
+  pub let elevate_user_case_release : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "A released grant is refused within its window; a missing record is no grant.",
+      block: {
+        sub rsp, 8;
+        mov rax, 1000;
+        mov [rip + _tuc_clock], rax;
+        mov rdi, 0x1001;
+        mov rsi, 0x77;
+        mov rdx, 5000;
+        call tuc_hold;
+        lea rdi, [rip + _tuc_grant];
+        call elevate_user_release;
+        mov rdi, 0x1001;
+        mov rsi, 0x77;
+        mov rdx, ELVU_ERR_NO_GRANT;
+        call tuc_require;
+        cmp rax, 0;
+        mov rax, 1;
+        jne tuc_rs_out;
+
+        xor rdi, rdi;
+        mov rsi, 0x1001;
+        mov rdx, 0x77;
+        call elevate_user_require;
+        mov rcx, rax;
+        mov rax, 2;
+        mov r9, ELVU_ERR_NO_GRANT;
+        cmp rcx, r9;
+        jne tuc_rs_out;
+        xor rdi, rdi;
+        call elevate_user_release;               // a missing record is not touched
+        xor rax, rax;
+      tuc_rs_out:
+        add rsp, 8;
+        ret
+      }
+    }
+}

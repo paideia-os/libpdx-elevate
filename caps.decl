@@ -21,6 +21,10 @@
 # the caller to grant, and it tells `paideia-as release --sign` what to hash
 # into manifest.pdxsig.  It does NOT relax any check the kernel enforces.
 
++entry elevate_user_request
+  KIND_IPC_ENDPOINT(write, broker)        # the seed's send entry
+  KIND_IPC_ENDPOINT(read,  reply_ep_id)   # the seed's receive entry
+
 +entry elevate_client_lookup_broker
   KIND_IPC_ENDPOINT(read, "svc.elevate-broker")
   # svc_lookup returns the broker endpoint id after checking the name-service

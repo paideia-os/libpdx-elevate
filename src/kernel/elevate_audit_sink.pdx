@@ -1,4 +1,4 @@
-// src/elevate_audit_sink.pdx -- libpdx-elevate.LE.M6-001
+// src/kernel/elevate_audit_sink.pdx -- libpdx-elevate.LE.M6-001
 //                                (paideia-os/libpdx-elevate#33)
 //
 // Named sink-append entry point over /system/audit/elevate.log.

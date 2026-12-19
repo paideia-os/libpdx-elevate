@@ -65,11 +65,11 @@ module ElevateClientRetryTest = structure {
 
   pub let mut _ecrw_stage : u64 = 0
 
-  // 32-byte REQ / reply-frame scratch for the request_ex_r call in
+  // ELEVATE_REQ_FRAME_BYTES request / reply scratch for the request_ex_r call in
   // stage 11.  Contents are not load-bearing; only NON-NULL address
   // is (assemble writes into req_buf; recv writes into reply_buf on
   // a successful take that we do not expect here).
-  pub let mut _ecrw_req_buf   : [u64; 4] = uninit @align(32)
+  pub let mut _ecrw_req_buf   : [u64; 5] = uninit @align(32)
   pub let mut _ecrw_reply_buf : [u64; 4] = uninit @align(32)
 
   pub let ecrw_ok   : [u8; 30] = "LIBPDX-ELEVATE LE.M1 RETRY OK\0"

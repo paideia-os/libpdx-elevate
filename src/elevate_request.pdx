@@ -153,6 +153,8 @@ module ElevateRequest = structure {
   pub let ELEVATE_REP_OFF_VERDICT : u64 = 0
   pub let ELEVATE_REP_OFF_ID      : u64 = 8
   pub let ELEVATE_REP_GRANT       : u64 = 0xFFFFEBA1   // the broker's ELVJ_APR, the one granting verdict
+  pub let ELEVATE_REP_BAD_REQ     : u64 = 0xFFFFEBA2   // ELVJ_BAD_REQ: not its length, or the reserved word set
+  pub let ELEVATE_REP_BAD_KIND    : u64 = 0xFFFFEBA3   // ELVJ_BAD_KIND: a kind with no policy row
 
   pub let ELV_ERR_DENIED : u64 = 0xFFFFE5E7
   pub let ELV_ERR_STALE  : u64 = 0xFFFFE5E8

@@ -1,0 +1,334 @@
+// L1 for the kernel-side set (src/kernel/): its kind check and the key its requests carry. The kernel
+// symbols it calls are defined here: a fixed HPET clock, svc.elevate-broker at endpoint 16, and an
+// endpoint pair that grants whatever request it was sent. The cap and journal primitives refuse; no
+// case reaches them. Each case returns 0, or the number of the check that failed.
+
+module TestKernelClient = structure {
+
+  pub let mut _tkc_sent      : [u64; 5] = uninit @align(8)   // the request endpoint_write_pending carried
+  pub let mut _tkc_req_buf   : [u64; 5] = uninit @align(8)
+  pub let mut _tkc_reply_buf : [u64; 4] = uninit @align(8)
+  pub let mut _tkc_ctx       : [u64; 6] = uninit @align(8)   // ELVC_CTX_BYTES
+
+  pub let hpet_now_ns : () -> u64 !{} @{} =
+    fn () -> unsafe {
+      effects: {}, capabilities: {},
+      justification: "A fixed clock: a 60 s deadline bound now stays live for every check.",
+      block: {
+        mov rax, 1000000000;
+        ret
+      }
+    }
+
+  pub let svc_lookup : (u64, u64) -> u64 !{} @{} =
+    fn (name_ptr: u64) (name_len: u64) -> unsafe {
+      effects: {}, capabilities: {},
+      justification: "svc.elevate-broker is registered at its reserved endpoint.",
+      block: {
+        mov rax, 16;                             // ELEVATE_BROKER_ENDPOINT_ID
+        ret
+      }
+    }
+
+  pub let endpoint_write_pending : (u64, u64, u64, u64) -> u64 !{mem} @{} =
+    fn (id: u64) (hdr: u64) (payload: u64) (len: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Keeps a copy of the request so a case can read the key the broker would get.",
+      block: {
+        lea r8, [rip + _tkc_sent];
+        mov r9, [rdx + 0];
+        mov [r8 + 0], r9;
+        mov r9, [rdx + 8];
+        mov [r8 + 8], r9;
+        mov r9, [rdx + 16];
+        mov [r8 + 16], r9;
+        mov r9, [rdx + 24];
+        mov [r8 + 24], r9;
+        mov r9, [rdx + 32];
+        mov [r8 + 32], r9;
+        xor rax, rax;                            // PENDING_WRITE_OK
+        ret
+      }
+    }
+
+  pub let endpoint_take_pending : (u64, u64, u64) -> u64 !{mem} @{} =
+    fn (id: u64) (hdr_out: u64) (payload_out: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "The broker's grant for the request just sent: ELVJ_APR and its id.",
+      block: {
+        xor rax, rax;
+        mov [rsi], rax;
+        mov rax, 0xFFFFEBA1;                     // ELVJ_APR
+        mov [rdx + 0], rax;
+        lea r8, [rip + _tkc_sent];
+        mov rax, [r8 + 32];
+        mov [rdx + 8], rax;
+        mov rax, 16;                             // ELVBD_REPLY_BYTES
+        ret
+      }
+    }
+
+  pub let elevate_channel_cap_mint_inner : (u64, u64, u64, u64, u64, u64) -> u64 !{} @{} =
+    fn (a: u64) (b: u64) (c: u64) (d: u64) (e: u64) (f: u64) -> unsafe {
+      effects: {}, capabilities: {},
+      justification: "Refuses: no case mints.",
+      block: {
+        mov rax, 0xFFFFFFFFFFFFFFFF;
+        ret
+      }
+    }
+
+  pub let elevate_channel_cap_revoke : (u64) -> u64 !{} @{} =
+    fn (row: u64) -> unsafe {
+      effects: {}, capabilities: {},
+      justification: "Refuses: no case lets a row lapse.",
+      block: {
+        mov rax, 0xFFFFFFFFFFFFFFFF;
+        ret
+      }
+    }
+
+  pub let uej_append : (u64, u64, u64, u64, u64, u64) -> u64 !{} @{} =
+    fn (a: u64) (b: u64) (c: u64) (d: u64) (e: u64) (f: u64) -> unsafe {
+      effects: {}, capabilities: {},
+      justification: "Refuses: no case journals.",
+      block: {
+        mov rax, 0xFFFFFFFFFFFFFFFF;
+        ret
+      }
+    }
+
+  pub let audit_append_leaf : (u64, u64, u64, u64) -> u64 !{} @{} =
+    fn (a: u64) (b: u64) (c: u64) (d: u64) -> unsafe {
+      effects: {}, capabilities: {},
+      justification: "Refuses: no case journals.",
+      block: {
+        mov rax, 0xFFFFFFFFFFFFFFFF;
+        ret
+      }
+    }
+
+  // tkc_require(kind, want) -> 0 when elevate_client_require(row 0, kind) returned want, else 1
+  pub let tkc_require : (u64, u64) -> u64 !{mem} @{cap, boot} =
+    fn (kind: u64) (want: u64) -> unsafe {
+      effects: {mem}, capabilities: {cap, boot},
+      justification: "rbx keeps the expectation across the check.",
+      block: {
+        push rbx;
+        mov rbx, rsi;
+        mov rsi, rdi;
+        xor rdi, rdi;                            // row 0
+        call elevate_client_require;
+        cmp rax, rbx;
+        mov rax, 0;
+        je  tkc_rq_out;
+        mov rax, 1;
+      tkc_rq_out:
+        pop rbx;
+        ret
+      }
+    }
+
+  pub let elevate_kernel_case_require_kind : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "A live row granted 0x1001 passes only 0x1001: the neighbouring 0x1000, a subset of its bits, kind 0 and a superset are refused.",
+      block: {
+        sub rsp, 8;
+        call elevate_client_cap_reset;
+        call elevate_client_require_reset;
+        xor rdi, rdi;
+        mov rsi, 60000000000;
+        call elevate_client_cap_bind_expire;
+        cmp rax, 0;
+        mov rax, 1;
+        jne tkc_rk_out;
+        xor rdi, rdi;
+        mov rsi, 0x1001;                         // R_ELEVATE_BROKER
+        call elevate_client_cap_bind_grant;
+        cmp rax, 0;
+        mov rax, 2;
+        jne tkc_rk_out;
+
+        mov rdi, 0x1001;
+        xor rsi, rsi;                            // ELCA_OK
+        call tkc_require;
+        cmp rax, 0;
+        mov rax, 3;
+        jne tkc_rk_out;
+        mov rdi, 0x1000;                         // the neighbouring kind
+        mov rsi, ELCA_ERR_WRONG_KIND;
+        call tkc_require;
+        cmp rax, 0;
+        mov rax, 4;
+        jne tkc_rk_out;
+        xor rdi, rdi;
+        mov rsi, ELCA_ERR_WRONG_KIND;
+        call tkc_require;
+        cmp rax, 0;
+        mov rax, 5;
+        jne tkc_rk_out;
+        mov rdi, 0x1003;
+        mov rsi, ELCA_ERR_WRONG_KIND;
+        call tkc_require;
+        cmp rax, 0;
+        mov rax, 6;
+        jne tkc_rk_out;
+        mov rdi, 3;                              // ELCA_ST_WRONG_KIND
+        call elevate_client_require_stat;
+        cmp rax, 3;
+        mov rax, 7;
+        jne tkc_rk_out;
+        call elevate_client_cap_reset;
+        xor rax, rax;
+      tkc_rk_out:
+        add rsp, 8;
+        ret
+      }
+    }
+
+  pub let elevate_kernel_case_check_grant : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "The send path's grant check is the same rule: only the kind asked.",
+      block: {
+        sub rsp, 8;
+        lea r8, [rip + _tkc_reply_buf];
+        mov rax, 0x1000;
+        mov [r8 + 8], rax;
+        lea rdi, [rip + _tkc_reply_buf];
+        mov rsi, 0x1001;
+        call elevate_client_check_grant;
+        mov rcx, rax;
+        mov rax, 1;
+        mov r9, ELVC_ERR_GRANT_INVALID;
+        cmp rcx, r9;
+        jne tkc_cg_out;
+        lea rdi, [rip + _tkc_reply_buf];
+        mov rsi, 0x1000;
+        call elevate_client_check_grant;
+        cmp rax, 0;
+        mov rax, 2;
+        jne tkc_cg_out;
+        xor rax, rax;
+      tkc_cg_out:
+        add rsp, 8;
+        ret
+      }
+    }
+
+  // tkc_request_ex(timeout_ns) -> elevate_client_request_ex(R_USER_SIGN, 60 s, req, reply endpoint 28, reply, timeout_ns)
+  pub let tkc_request_ex : (u64) -> u64 !{mem} @{boot} =
+    fn (timeout_ns: u64) -> unsafe {
+      effects: {mem}, capabilities: {boot},
+      justification: "The keyed kind, through the globals path.",
+      block: {
+        sub rsp, 8;
+        mov r9, rdi;
+        mov rdi, 0x1004;                         // R_USER_SIGN
+        mov rsi, 60000000000;
+        lea rdx, [rip + _tkc_req_buf];
+        mov rcx, 28;
+        lea r8, [rip + _tkc_reply_buf];
+        call elevate_client_request_ex;
+        add rsp, 8;
+        ret
+      }
+    }
+
+  pub let elevate_kernel_case_request_key : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "request_ex sends the key elevate_client_set_key bound, so a keyed kind reaches the broker with its key; the grant is the kind asked.",
+      block: {
+        sub rsp, 8;
+        mov rdi, 0x5A5A;
+        call elevate_client_set_key;
+        mov rdi, 1000000000;
+        call tkc_request_ex;
+        cmp rax, 0;                              // ELVC_OK
+        mov rax, 1;
+        jne tkc_rk2_out;
+        lea r8, [rip + _tkc_sent];
+        mov rax, 2;
+        mov rcx, [r8 + 0];
+        cmp rcx, 0x1004;
+        jne tkc_rk2_out;
+        mov rax, 3;
+        mov rcx, [r8 + 8];
+        cmp rcx, 0x5A5A;                         // ELEVATE_REQ_OFF_KEY
+        jne tkc_rk2_out;
+        mov rax, 4;
+        lea r8, [rip + _tkc_reply_buf];
+        mov rcx, [r8 + 8];
+        cmp rcx, 0x1004;                         // the granted kind
+        jne tkc_rk2_out;
+
+        xor rdi, rdi;
+        call elevate_client_set_key;
+        mov rdi, 1000000000;
+        call tkc_request_ex;
+        cmp rax, 0;
+        mov rax, 5;
+        jne tkc_rk2_out;
+        lea r8, [rip + _tkc_sent];
+        mov rax, 6;
+        mov rcx, [r8 + 8];
+        cmp rcx, 0;                              // unbound: no key
+        jne tkc_rk2_out;
+        xor rax, rax;
+      tkc_rk2_out:
+        add rsp, 8;
+        ret
+      }
+    }
+
+  pub let elevate_kernel_case_request_ctx_key : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "request_ex_ctx sends the ctx's key, not the global; the default ctx snapshots the global.",
+      block: {
+        sub rsp, 8;
+        xor rdi, rdi;
+        call elevate_client_set_key;
+        lea rdi, [rip + _tkc_ctx];
+        mov rsi, 1000000000;                     // explicit timeout
+        call _elevate_client_build_default_ctx;
+        lea r8, [rip + _tkc_ctx];
+        mov rax, 0x99;
+        mov [r8 + 40], rax;                      // ELVC_CTX_KEY_OFF
+        mov rdi, 0x1004;
+        mov rsi, 60000000000;
+        lea rdx, [rip + _tkc_req_buf];
+        mov rcx, 28;
+        lea r8, [rip + _tkc_reply_buf];
+        lea r9, [rip + _tkc_ctx];
+        call elevate_client_request_ex_ctx;
+        cmp rax, 0;
+        mov rax, 1;
+        jne tkc_rc_out;
+        lea r8, [rip + _tkc_sent];
+        mov rax, 2;
+        mov rcx, [r8 + 8];
+        cmp rcx, 0x99;
+        jne tkc_rc_out;
+
+        mov rdi, 0x77;
+        call elevate_client_set_key;
+        lea rdi, [rip + _tkc_ctx];
+        xor rsi, rsi;
+        call _elevate_client_build_default_ctx;
+        xor rdi, rdi;
+        call elevate_client_set_key;
+        lea r8, [rip + _tkc_ctx];
+        mov rax, 3;
+        mov rcx, [r8 + 40];
+        cmp rcx, 0x77;
+        jne tkc_rc_out;
+        xor rax, rax;
+      tkc_rc_out:
+        add rsp, 8;
+        ret
+      }
+    }
+}

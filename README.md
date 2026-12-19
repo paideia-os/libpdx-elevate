@@ -36,6 +36,8 @@ and the M4 smoke matrix compares packer output against `elv_pack_req`.
 
 ## API surface
 
+`src/*.pdx` is the ring-3 client a tool links, raw syscalls and seeded caps only: `ElevateUser` (`elevate_user_request(kind, key, window_ns, seed, grant)`, `elevate_user_require(grant, kind, key)`, `elevate_user_release(grant)`), `ElevateUserSys` and `ElevateRequest`. `src/kernel/` is the kernel-side set the boot witnesses use; it calls kernel-only symbols.
+
 ### `src/elevate_request.pdx` — module `ElevateRequest`
 
 REQ-frame builder and the client-side mirrors of the kernel validators.
@@ -49,7 +51,7 @@ REQ-frame builder and the client-side mirrors of the kernel validators.
 | `elevate_request_write_frame(buf, kind, key, window_ns, req_id) -> u64 !{mem} @{}` | Write svc.elevate-broker's request (`ELEVATE_REQ_*`) into `buf`; `buf` is left untouched on any error. |
 | `elevate_request_reply_check(req_buf, reply_buf, reply_len) -> u64 !{mem} @{}` | `ELV_OK` for a grant to this request, `ELV_ERR_DENIED` for a refusal, `ELV_ERR_STALE` for a reply to another request. |
 
-### `src/elevate_client.pdx` — module `ElevateClient`
+### `src/kernel/elevate_client.pdx` — module `ElevateClient`
 
 Broker name binding, client stats, and the M1 send-and-block skeleton.
 
@@ -61,7 +63,7 @@ Broker name binding, client stats, and the M1 send-and-block skeleton.
 | `elevate_client_lookup_broker() -> u64 !{mem} @{}` | Resolve `"svc.elevate-broker"` via `svc_lookup`; returns the endpoint id or `SVC_LOOKUP_NONE`. |
 | `elevate_client_request_norealize(caps, dur, req_buf, reply_buf) -> u64 !{mem} @{}` | **Never dispatches.** Gate buffers, assemble REQ, resolve broker, stop and return `ELVC_NOT_DISPATCHED`. Renamed at ENH-005 (#12) from `elevate_client_request` — that name is gone; do not gate a privileged operation on this return. Use `elevate_client_request_ex` or `elevate_client_acquire` instead. |
 
-### `src/elevate_client_policy.pdx` — module `ElevateClientPolicy`
+### `src/kernel/elevate_client_policy.pdx` — module `ElevateClientPolicy`
 
 16-row × 48-byte cached policy table; mirror of the kernel `ElevatePolicy`
 match semantics.
@@ -76,7 +78,7 @@ match semantics.
 | `elevate_client_policy_check(target_fp_lo, caps, dur) -> u64 !{mem} @{}` | First matching row index, or `ELCP_ERR_NO_MATCH`. Match = enabled ∧ (target 0 or equal) ∧ `caps ⊆ row.caps` ∧ `dur ≤ row.max_dur`. |
 | `elevate_client_policy_hit(idx) -> u64 !{mem} @{}` | Register a hit on a matched row; refuses `ELCP_ERR_RATE_LIMIT` past the row's cap (`rate_per_hour == 0` means unlimited). |
 
-### `src/elevate_client_send.pdx` — module `ElevateClientSend`
+### `src/kernel/elevate_client_send.pdx` — module `ElevateClientSend`
 
 The real transport half: header packing, publish, bounded recv, grant
 validation, and the M2 full-flow entry point.
@@ -91,13 +93,13 @@ validation, and the M2 full-flow entry point.
 | `elevate_client_pack_hdr(reply_ep_id, payload_len) -> u64 !{} @{}` | Pack the 8-byte IPC frame header, byte-identical to `frame_encode`. |
 | `elevate_client_send_req(broker_ep_id, reply_ep_id, req_buf) -> u64 !{mem} @{}` | Publish the 32-byte REQ via `endpoint_write_pending`; any refusal collapses to `ELVC_ERR_SEND_FAIL`. |
 | `elevate_client_recv_reply(reply_ep_id, reply_buf, timeout_ns, req_buf) -> u64 !{mem} @{boot}` | Bounded poll of `endpoint_take_pending` against an `hpet_now_ns` deadline; drops replies to other requests, `ELVC_ERR_DENIED` on a refusal. |
-| `elevate_client_check_grant(reply_buf, requested_caps) -> u64 !{mem} @{}` | `(granted & requested) == granted`; mirror of kernel `elv_check_grant`. |
-| `elevate_client_request_ex(caps, dur, req_buf, reply_ep_id, reply_buf, timeout_ns) -> u64 !{mem} @{boot}` | Full M2 flow: policy consult → REQ assemble → broker lookup → send → recv → grant-subset check. `timeout_ns == 0` selects fast/human by policy classification. |
-| `elevate_client_request_ex_ctx(caps, dur, req_buf, reply_ep_id, reply_buf, ctx_buf) -> u64 !{mem} @{boot}` | ENH-006: explicit-context twin of `elevate_client_request_ex` — reads `target_fp_lo` / fast / human / explicit-timeout from a caller-owned 32-byte `ctx_buf` instead of the process-global singletons, so concurrent flows in one process (e.g. a shell brokering several jobs) do not race each other. `ELVC_ERR_BAD_CTX` if `ctx_buf == 0`. |
+| `elevate_client_check_grant(reply_buf, kind) -> u64 !{mem} @{}` | The granted kind is the kind asked. |
+| `elevate_client_request_ex(caps, dur, req_buf, reply_ep_id, reply_buf, timeout_ns) -> u64 !{mem} @{boot}` | Full M2 flow: policy consult → REQ assemble (its key `elevate_client_set_key`'s) → broker lookup → send → recv → grant check. `timeout_ns == 0` selects fast/human by policy classification. |
+| `elevate_client_request_ex_ctx(caps, dur, req_buf, reply_ep_id, reply_buf, ctx_buf) -> u64 !{mem} @{boot}` | ENH-006: explicit-context twin of `elevate_client_request_ex` — reads `target_fp_lo` / fast / human / explicit-timeout / key from a caller-owned `ELVC_CTX_BYTES` `ctx_buf` instead of the process-global singletons, so concurrent flows in one process (e.g. a shell brokering several jobs) do not race each other. `ELVC_ERR_BAD_CTX` if `ctx_buf == 0`. |
 | `_elevate_client_build_default_ctx(ctx_buf_out, explicit_timeout_ns) -> () !{mem} @{}` | LE.M1-002 (private-by-convention): shared "hidden default-context helper" used by the three legacy-wrapper entry points (`_ex_j`, `_ex_r`, `_acquire`). Snapshots the three process-global mutables into a caller-owned 32-byte ctx buffer (fast / human default sentinels stay 0; the ctx variant's own timeout resolution substitutes the constants). |
 | `elevate_client_cap_drain_broker_exp(reply_ep_id) -> u64 !{mem} @{cap}` | LE.M7-002 (#36): non-blocking single-sweep drain of `reply_ep_id` for pending `ELV_OP_EXP` frames, forwarding each to `elevate_client_cap_revoke_cascade` by row_id and summing the returns. Kernel does not emit `ELV_OP_EXP` today (client-side scaffolding; see the file header). Reuses `ELVC_ERR_BAD_REPLY_EP` for the `[1..127]` gate. |
 
-### `src/elevate_client_acquire.pdx` — module `ElevateClientAcquire`
+### `src/kernel/elevate_client_acquire.pdx` — module `ElevateClientAcquire`
 
 Composed flow returning a grant **handle** (`row_id`) instead of a bare
 status — ENH-001 (#11), the structural answer to "the elevate gate is
@@ -111,22 +113,22 @@ missing argument, not a skipped statement.
 | `elevate_client_acquire(caps, dur, req_buf, reply_ep_id, reply_buf, mint_ctx_buf) -> u64 !{mem} @{boot, cap}` | Full `request_ex_r` flow, then mint + shadow-bind (expire + granted caps). Returns `row_id` (`< 16`) on success; every failure passes through the ORIGINAL band from whichever layer refused, or `ELCA_ERR_BAD_BUF` if `mint_ctx_buf == 0`. `mint_ctx_buf` is a 40-byte, 5-word caller buffer: `parent_ep_slot`, `request_id`, `requester_pid`, `target_cap_kind`, `target_cap_rights` (see the file header for the exact layout). LE.M1-002 refactor: this is now a thin wrapper over `elevate_client_acquire_ctx` via `_elevate_client_build_default_ctx` (globals snapshot → 7-arg delegation); public 6-arg signature and byte-identical behaviour preserved. |
 | `elevate_client_acquire_ctx(caps, dur, req_buf, reply_ep_id, reply_buf, mint_ctx_buf, ctx_buf) -> u64 !{mem} @{boot, cap}` | LE.M1-002 (#20): explicit-context twin of `elevate_client_acquire`. SEVEN-argument SysV call (7th arg on stack) — the first in this library to use paideia-as's 7-arg support. Dispatches step 2 through `elevate_client_request_ex_r_ctx` so `ctx_buf` (32-byte, ENH-006 layout) carries target_fp_lo/fast/human/explicit_timeout end-to-end; `mint_ctx_buf` layout is unchanged. Gate priority: `ctx_buf==0` (widest surface) → `ELVC_ERR_BAD_CTX`; then `mint_ctx_buf==0` → `ELCA_ERR_BAD_BUF`; then `reply_buf==0` → `ELCA_ERR_BAD_REPLY_BUF`. |
 
-### `src/elevate_client_require.pdx` — module `ElevateClientRequire`
+### `src/kernel/elevate_client_require.pdx` — module `ElevateClientRequire`
 
 Per-op re-assert against an `elevate_client_acquire` handle — ENH-002
 (#13). No broker hop: a bounded local freshness check plus a
-caps-subset check against the shadow grant map. A recursive walk over
+kind check against the shadow grant map. A recursive walk over
 N objects calls this once per item; the cost is a clock read.
 
 | Signature | Purpose |
 | --- | --- |
 | `elevate_client_require_reset() -> () !{mem} @{}` | Scrub the 8-slot require stats. Boot/teardown only. |
 | `elevate_client_require_note(which) -> () !{mem} @{}` / `elevate_client_require_stat(which) -> u64 !{mem} @{}` | Bounded stats increment / read; out of range is a no-op resp. `0`. |
-| `elevate_client_require(row_id, needed_caps) -> u64 !{mem} @{cap, boot}` | Freshness (`elevate_client_cap_check_and_revoke`) then `(needed & granted) == needed` against the shadow grant map. `ELCA_ERR_EXPIRED` / `ELCA_ERR_CAPS_INSUFFICIENT` on refusal; `ELCC_ERR_BAD_ROW` / `_NO_DEADLINE` / `_NO_GRANT` pass through as caller-usage errors. |
-| `elevate_client_require_j(actor_fp_lo, row_id, needed_caps) -> u64 !{mem} @{cap, boot}` | ENH-004: audit-wrapped `elevate_client_require` — journals one per-op record (`elevate_client_journal_op`) on every AUTHORIZED use, none on a refusal. The per-op record count against one REQ/APR pair is the grant-amplification signal. |
-| `elevate_client_require_scoped(row_id, needed_caps, scope_fp) -> u64 !{mem} @{cap, boot}` | ENH-003: `elevate_client_require` plus a scope match (`elevate_client_cap_get_scope`) and a budget consume (`elevate_client_cap_consume_budget`), both no-ops when never bound. `ELCA_ERR_SCOPE_MISMATCH` / `ELCC_ERR_BUDGET_EXHAUSTED` on refusal. |
+| `elevate_client_require(row_id, kind) -> u64 !{mem} @{cap, boot}` | Freshness (`elevate_client_cap_check_and_revoke`) then `kind == granted` against the shadow grant map. `ELCA_ERR_EXPIRED` / `ELCA_ERR_WRONG_KIND` on refusal; `ELCC_ERR_BAD_ROW` / `_NO_DEADLINE` / `_NO_GRANT` pass through as caller-usage errors. |
+| `elevate_client_require_j(actor_fp_lo, row_id, kind) -> u64 !{mem} @{cap, boot}` | ENH-004: audit-wrapped `elevate_client_require` — journals one per-op record (`elevate_client_journal_op`) on every AUTHORIZED use, none on a refusal. The per-op record count against one REQ/APR pair is the grant-amplification signal. |
+| `elevate_client_require_scoped(row_id, kind, scope_fp) -> u64 !{mem} @{cap, boot}` | ENH-003: `elevate_client_require` plus a scope match (`elevate_client_cap_get_scope`) and a budget consume (`elevate_client_cap_consume_budget`), both no-ops when never bound. `ELCA_ERR_SCOPE_MISMATCH` / `ELCC_ERR_BUDGET_EXHAUSTED` on refusal. |
 
-### `src/elevate_client_cap.pdx` — module `ElevateClientCap`
+### `src/kernel/elevate_client_cap.pdx` — module `ElevateClientCap`
 
 `Cap<KIND_ELEVATE_CHANNEL>` mint plus client-side bounded-lifetime
 self-invalidation.
@@ -143,7 +145,7 @@ self-invalidation.
 | `elevate_client_cap_bind_budget(row_id, max_ops) -> u64 !{mem} @{}` / `elevate_client_cap_get_budget_remaining(row_id) -> u64 !{mem} @{}` / `elevate_client_cap_consume_budget(row_id) -> u64 !{mem} @{}` | ENH-003: bind / read / consume a per-handle op budget. `max_ops == 0` clears (unbounded). Stored as `remaining + 1` internally so a bound-and-exhausted row stays distinguishable from an unbound one; `consume_budget` refuses `ELCC_ERR_BUDGET_EXHAUSTED` forever once spent, not just once. |
 | `elevate_client_cap_narrow_stub(rights_in) -> u64 !{} @{}` | **Legacy stub**, retained for source compatibility. See `cap_narrow_rights` below for the current swap site. |
 | `cap_narrow_rights(cap_id, rights_mask) -> u64 !{} @{}` | LE.M2-001 (#23): **WEAK stub** matching libpdx-cap's real `cap_narrow_rights` signature one-for-one; no libpdx-cap satellite resolves at this workspace HEAD, so the body ANDs `rights_mask` against a dummy full-rights mask (discarded) and returns `cap_id` unchanged. Swap is one function body when libpdx-cap M1-002 lands. |
-| `elevate_audit_sink_append(kind, seq, actor_fp_lo, body0, body1, body2) -> u64 !{} @{}` (`src/elevate_audit_sink.pdx`) | LE.M6-001 (#33): **WEAK stub**; `elevate_client_journal.pdx`'s private `_elevate_client_audit_file_append` delegates here. No line is written to `/system/audit/elevate.log` — returns `0` unconditionally — pending libpdx-audit#32's `audit_file_append`. |
+| `elevate_audit_sink_append(kind, seq, actor_fp_lo, body0, body1, body2) -> u64 !{} @{}` (`src/kernel/elevate_audit_sink.pdx`) | LE.M6-001 (#33): **WEAK stub**; `elevate_client_journal.pdx`'s private `_elevate_client_audit_file_append` delegates here. No line is written to `/system/audit/elevate.log` — returns `0` unconditionally — pending libpdx-audit#32's `audit_file_append`. |
 | `elevate_client_last_audit_seq(h) -> u64 !{mem} @{}` / `elevate_client_last_audit_kind(h) -> u64 !{mem} @{}` | LE.M6-002 (#34): client-facing attribution getters over the per-handle shadow fields, thin wrappers over `elevate_client_cap_get_last_audit_seq` / `_kind`. `elevate_client_journal_op`'s success path now also stamps these (previously only `elevate_client_cap_attest` did). |
 | `elevate_client_cap_mint(parent_ep_slot, rights, request_id, requester_pid, target_cap_kind, target_cap_rights) -> u64 !{mem} @{cap}` | Wrapper over the kernel `elevate_channel_cap_mint_inner`; returns `row_id` (< 16) or `ELCC_ERR_MINT_FAIL`. |
 | `elevate_client_cap_expired(row_id) -> u64 !{mem} @{boot}` | `1` expired / `0` live, or `ELCC_ERR_BAD_ROW` / `ELCC_ERR_NO_DEADLINE`. |
@@ -153,7 +155,7 @@ self-invalidation.
 | `elevate_client_cap_scrub_row(row_id) -> () !{mem} @{}` | LE.M7-001 (#35): zero all eight per-row shadow maps for `row_id`. Factored out of `_check_and_revoke` / `_derive`'s own inline scrubs as the third call site (`revoke_cascade`, below). Out-of-range `row_id` is a silent no-op. |
 | `elevate_client_cap_revoke_cascade(row_id) -> u64 !{mem} @{cap}` | LE.M7-001 (#35): force-revokes `row_id` and every transitive parent-map descendant (LE.M3-002), deepest generation first. Returns the revoked count (self + descendants); a kernel refusal other than "already revoked" aborts immediately with `ELCC_ERR_CASCADE_FAIL = 0xFFFFEA74`. Idempotent — a second call on an already-swept chain returns `0`. Best-effort journals each revoke via `elevate_client_journal_revoke_cascade`. |
 
-### `src/elevate_client_journal.pdx` — module `ElevateClientJournal`
+### `src/kernel/elevate_client_journal.pdx` — module `ElevateClientJournal`
 
 Audit-first REQ/APR journaling through the kernel user-events journal.
 
@@ -169,7 +171,7 @@ Audit-first REQ/APR journaling through the kernel user-events journal.
 | `elevate_client_cap_attest(row_id, actor_fp_lo, reason_fp_lo) -> u64 !{mem} @{}` | LE.M5-001 (#31): append an `ELVJ_EVT_ATTEST = 4` record (`body1 = actor_fp_lo`, `body2 = reason_fp_lo`) and stamp `row_id`'s shadow `last_audit_seq` / `last_audit_kind` (`elevate_client_cap.pdx`) so `elevate_client_cap_derive` can gate on it (LE.M5-002, #32). Returns the seq or `ELVJ_ERR_BAD_ACTOR` / `_ATTEST_JOURNAL_FAIL`. |
 | `elevate_client_journal_revoke_cascade(actor_fp_lo, row_id, cascade_root_row_id) -> u64 !{mem} @{}` | LE.M7-001 (#35): append an `ELVJ_EVT_REVOKE_CASCADE = 5` record per row `elevate_client_cap_revoke_cascade` revokes (`body1 = row_id` just revoked, `body2 = cascade_root_row_id`). Returns the seq or `ELVJ_ERR_BAD_ACTOR` / `_REVOKE_CASCADE_JOURNAL_FAIL`; the caller treats this as best-effort. |
 
-### `src/elevate_client_retry.pdx` — module `ElevateClientRetry`
+### `src/kernel/elevate_client_retry.pdx` — module `ElevateClientRetry`
 
 Bounded retry-with-backoff over the audit-wrapped flow.
 
@@ -184,7 +186,7 @@ Bounded retry-with-backoff over the audit-wrapped flow.
 | `elevate_client_request_ex_r(caps, dur, req_buf, reply_ep_id, reply_buf, timeout_ns) -> u64 !{mem} @{boot}` | Retry-wrapped full flow. Retriable set is exactly `{ELVC_ERR_TIMEOUT, ELVC_ERR_SEND_FAIL, ELVC_ERR_LOOKUP_FAIL}`; everything else passes through. Exhaustion returns `ELVR_ERR_EXHAUSTED`. LE.M1-002 refactor: now a thin wrapper over `elevate_client_request_ex_r_ctx` via `_elevate_client_build_default_ctx`; public signature and byte-identical behaviour preserved. |
 | `elevate_client_request_ex_r_ctx(caps, dur, req_buf, reply_ep_id, reply_buf, ctx_buf) -> u64 !{mem} @{boot}` | LE.M1-002 (#20): explicit-context twin of `_ex_r`. Each retry attempt fires through `elevate_client_request_ex_j_ctx` so actor identity + timeout classification stay stable across retries (a per-attempt globals read cannot race the retry loop). `ELVC_ERR_BAD_CTX` if `ctx_buf == 0`; the bad-arg return does NOT charge a retry attempt (`ELVR_ST_ATTEMPTS` unchanged). |
 
-### `src/elevate_client_outcome.pdx` — module `ElevateClientOutcome`
+### `src/kernel/elevate_client_outcome.pdx` — module `ElevateClientOutcome`
 
 Client-side ALLOW / DENY / TIMEOUT reconciliation (R90-XREPO.011.M1-006,
 #18). Reduces the open-ended `ELV*_ERR_*` taxonomy the transport /
@@ -273,7 +275,7 @@ this band because the issue that named it treats it as the same
 per-op-refusal family as `ELCA_ERR_EXPIRED` / `_CAPS_INSUFFICIENT`),
 and an `ELCC_*` extension band `0xFFFFEA70..7F` (LE.M3 + LE.M7-001:
 `ERR_CYCLE_DETECTED`, `ERR_BAD_CTX`, `ERR_ZERO_GRANT`, `ERR_CASCADE_FAIL`
-— see the "EXTENSION BAND" header in `src/elevate_client_cap.pdx` for
+— see the "EXTENSION BAND" header in `src/kernel/elevate_client_cap.pdx` for
 why these four sit outside the base `0x30..3F` band). `0` is success
 in every band. The boot witness
 `tests/elevate_client_bands_test.pdx` (LE.M1-005, #37) asserts these

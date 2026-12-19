@@ -1,4 +1,4 @@
-// src/elevate_client_send.pdx -- libpdx-elevate.M2-002 (paideia-os/libpdx-elevate#4)
+// src/kernel/elevate_client_send.pdx -- libpdx-elevate.M2-002 (paideia-os/libpdx-elevate#4)
 //
 // Real ElevateRequest send-and-block-on-reply with configurable timeout.
 //
@@ -65,7 +65,7 @@
 //
 //   0xFFFFEA01  ELVC_ERR_TIMEOUT       -- deadline reached with no reply
 //   0xFFFFEA02  ELVC_ERR_BAD_REPLY     -- reply op != ELV_OP_APR
-//   0xFFFFEA03  ELVC_ERR_GRANT_INVALID -- granted caps not a subset of requested
+//   0xFFFFEA03  ELVC_ERR_GRANT_INVALID -- the granted kind is not the kind asked
 //   0xFFFFEA04  ELVC_ERR_BAD_EXPIRE    -- reply expire_ns is 0 or in the past
 //   0xFFFFEA05  ELVC_ERR_BAD_REPLY_EP  -- reply_ep_id out of [1..127]
 //   0xFFFFEA06  ELVC_ERR_BAD_CTX       -- ENH-006 (#17): ctx_buf is 0
@@ -215,6 +215,8 @@ module ElevateClientSend = structure {
   // codebase-wide `pub let ... (u64, u64, u64, u64, u64, u64, u64)`
   // grep at libpdx-elevate.M2 close).
   pub let mut _elevate_client_target_fp_lo : u64 = 0
+  // The key a keyed kind (R_USER_SIGN) acts under; the request's ELEVATE_REQ_OFF_KEY. 0 for other kinds.
+  pub let mut _elevate_client_key : u64 = 0
 
   // ---- Wire constants (mirror of ELV_OP_*) ----
 
@@ -354,6 +356,18 @@ module ElevateClientSend = structure {
       block: {
         lea r10, [rip + _elevate_client_target_fp_lo];
         mov rax, [r10 + 0];
+        ret
+      }
+    }
+
+  // elevate_client_set_key(key) -> (): the key request_ex and the default ctx carry. Reset it to 0
+  // before a kind that takes none.
+  pub let elevate_client_set_key : (u64) -> () !{mem} @{} =
+    fn (key: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "The globals path's twin of ELVC_CTX_KEY_OFF, as target_fp_lo is of its ctx slot.",
+      block: {
+        mov [rip + _elevate_client_key], rdi;
         ret
       }
     }
@@ -579,28 +593,17 @@ module ElevateClientSend = structure {
     }
 
   // ==========================================================================
-  // elevate_client_check_grant(reply_buf, requested_caps) -> ELVC_*
-  //
-  // Verify the APR frame's granted_caps is a strict subset of what
-  // the caller asked for.  granted_caps lives at reply_buf + 8 (body
-  // word 0 per elevate_channel.pdx §1); the same mask also appears
-  // packed into bits [23:8] of the op_word at reply_buf + 0.  We
-  // validate the body word (the canonical source per the wire spec
-  // note in elevate_request.pdx WHY REDECLARE) rather than the
-  // op-word slice.
-  //
-  // Returns ELVC_OK on subset, ELVC_ERR_GRANT_INVALID otherwise.
+  // elevate_client_check_grant(reply_buf, kind) -> ELVC_OK | ELVC_ERR_GRANT_INVALID
+  //   The granted kind (reply_buf + 8, written by elevate_client_recv_reply) must be the kind asked.
   // ==========================================================================
 
   pub let elevate_client_check_grant : (u64, u64) -> u64 !{mem} @{} =
-    fn (reply_buf: u64) (requested_caps: u64) -> unsafe {
+    fn (reply_buf: u64) (kind: u64) -> unsafe {
       effects: {mem}, capabilities: {},
-      justification: "libpdx-elevate.M2-002 (#4): (granted & requested) == granted matches elv_check_grant at src/kernel/core/ipc/elevate_channel.pdx:222. Leaf. Labels prefixed elcs_cg_.",
+      justification: "Kinds are policy rows, not bit masks, so only the same kind is granted: a subset test would take a grant for 0x1001 as one for 0x1000.",
       block: {
-        mov rax, [rdi + 8];              // granted_caps
-        mov r10, rax;
-        and r10, rsi;
-        cmp r10, rax;
+        mov rax, [rdi + 8];              // the granted kind
+        cmp rax, rsi;
         jne elcs_cg_bad;
         xor rax, rax;                    // ELVC_OK
         ret;
@@ -699,7 +702,7 @@ module ElevateClientSend = structure {
         mov r8, rax;                     // req_id
         mov rdi, r13;                    // req_buf
         mov rsi, r12;                    // kind
-        xor rdx, rdx;                    // key: none on this path
+        mov rdx, [rip + _elevate_client_key];
         mov rcx, [rsp + 0];              // window_ns (from stash)
         call elevate_request_write_frame;
         cmp rax, 0;
@@ -729,9 +732,9 @@ module ElevateClientSend = structure {
         cmp rax, 0;
         jne elcs_rx_out;                 // TIMEOUT / DENIED pass through
 
-        // ---- Step 6: validate grant subset ----
+        // ---- Step 6: the grant is the kind asked ----
         mov rdi, r14;                    // reply_buf
-        mov rsi, r12;                    // requested caps
+        mov rsi, r12;                    // kind
         call elevate_client_check_grant;
 
       elcs_rx_out:
@@ -771,9 +774,7 @@ module ElevateClientSend = structure {
   // process-global mutables into a stack-local ctx buffer.
   // ==========================================================================
   //
-  // 40 bytes, five u64 words (grown at the #20 build-fix from 32 bytes
-  // / 4 words -- see the WHY SIX ARGS note on elevate_client_acquire_
-  // ctx in acquire.pdx). Every field with a 0-means-default sentinel
+  // ELVC_CTX_BYTES, six u64 words. Every field with a 0-means-default sentinel
   // uses the SAME convention _elevate_client_human_timeout_ns /
   // _elevate_client_fast_timeout_ns already use for THEIR mutable
   // globals -- the difference is that these values live in a buffer
@@ -795,14 +796,9 @@ module ElevateClientSend = structure {
   //                                 owned 40-byte mint_ctx buffer (see
   //                                 acquire.pdx's file header for the
   //                                 5-word mint layout). Read ONLY by
-  //                                 elevate_client_acquire_ctx; the
-  //                                 other three consumers (_ex_ctx,
-  //                                 _ex_j_ctx, _ex_r_ctx) never touch
-  //                                 this offset, so a caller that
-  //                                 composes only those three may pass
-  //                                 a 32-byte buffer and skip the slot.
+  //                                 elevate_client_acquire_ctx.
   //                                 A caller feeding _acquire_ctx MUST
-  //                                 own a 40-byte buffer and set this
+  //                                 own an ELVC_CTX_BYTES ctx and set this
   //                                 slot to a non-zero mint_ctx pointer
   //                                 (0 refuses ELCA_ERR_BAD_BUF).
   //                                 Folded into the ctx at #20's build
@@ -813,12 +809,15 @@ module ElevateClientSend = structure {
   //                                 B1708; folding pointer into ctx
   //                                 preserves the flow without demoting
   //                                 the block to a safe body).
+  //   [+40] key                 -- the request's key (ELVC_CTX_KEY_OFF)
 
   pub let ELVC_CTX_TARGET_FP_LO_OFF     : u64 = 0
   pub let ELVC_CTX_FAST_TIMEOUT_OFF     : u64 = 8
   pub let ELVC_CTX_HUMAN_TIMEOUT_OFF    : u64 = 16
   pub let ELVC_CTX_EXPLICIT_TIMEOUT_OFF : u64 = 24
   pub let ELVC_CTX_MINT_CTX_BUF_OFF     : u64 = 32
+  pub let ELVC_CTX_KEY_OFF              : u64 = 40   // the request's key; every ctx is ELVC_CTX_BYTES
+  pub let ELVC_CTX_BYTES                : u64 = 48
 
   // ==========================================================================
   // _elevate_client_build_default_ctx(ctx_buf_out, explicit_timeout_ns) -> ()
@@ -844,7 +843,7 @@ module ElevateClientSend = structure {
   // read, one `ret`. capabilities: {} -- reads a bss global via lea+
   // mov, mirroring elevate_client_get_target_fp_lo's own annotation.
   //
-  // Args (SysV): rdi = ctx_buf_out (caller-owned 32-byte scratch,
+  // Args (SysV): rdi = ctx_buf_out (caller-owned ELVC_CTX_BYTES scratch,
   // typically a stack buffer inside the wrapper's own frame),
   // rsi = explicit_timeout_ns (raw caller value; 0 preserved).
   // ==========================================================================
@@ -852,7 +851,7 @@ module ElevateClientSend = structure {
   pub let _elevate_client_build_default_ctx : (u64, u64) -> () !{mem} @{} =
     fn (ctx_buf_out: u64) (explicit_timeout_ns: u64) -> unsafe {
       effects: {mem}, capabilities: {},
-      justification: "libpdx-elevate.LE.M1-002 (#20): shared 'hidden default-context helper' that snapshots the three process-global mutables (_elevate_client_target_fp_lo, plus 0-means-default sentinels for _elevate_client_fast_timeout_ns / _human_timeout_ns) into a caller-owned 32-byte ctx buffer. Callers are the three process-global-singleton WRAPPERS around the new ctx variants (elevate_client_request_ex_j, _ex_r, _acquire) -- their public signatures stay unchanged, they build a stack-local ctx here, and delegate to the corresponding _ctx entry point. The stored fast/human sentinels are 0 (not the resolved constants) because the ctx variant's own timeout-resolution path (see elevate_client_request_ex_ctx's elcx_rx_have_timeout block) already substitutes ELVC_FAST_TIMEOUT_DEFAULT_NS / ELVC_HUMAN_TIMEOUT_DEFAULT_NS for a 0 slot, matching the getter behaviour byte-for-byte. explicit_timeout_ns is the caller's own `timeout_ns` argument forwarded verbatim (0 preserved) so the wrapper's user-facing semantics are unchanged (0 -> auto-select fast/human by policy; >0 -> use directly). Leaf; four qword stores + one bss read. No callee-save writes. rax used as zero source for the two default-sentinel slots; r10 holds the &target_fp_lo pointer across the load. Alignment: no nested CALL, no stack adjustment required (caller's rsp discipline is unchanged). Labels prefixed elcs_bd_.",
+      justification: "Snapshots the process globals (target fp, key; timeouts 0, their defaults) into the caller's ctx, so each wrapper's flow carries its own copy.",
       block: {
         lea r10, [rip + _elevate_client_target_fp_lo];
         mov rax, [r10 + 0];
@@ -861,6 +860,8 @@ module ElevateClientSend = structure {
         mov [rdi + 8], rax;              // ctx[+8]  = 0 (fast timeout: default)
         mov [rdi + 16], rax;             // ctx[+16] = 0 (human timeout: default)
         mov [rdi + 24], rsi;             // ctx[+24] = explicit_timeout_ns
+        mov rax, [rip + _elevate_client_key];
+        mov [rdi + 40], rax;             // ELVC_CTX_KEY_OFF
         ret
       }
     }
@@ -972,7 +973,7 @@ module ElevateClientSend = structure {
         mov r8, rax;                     // req_id
         mov rdi, r13;                    // req_buf
         mov rsi, r12;                    // kind
-        xor rdx, rdx;                    // key: none on this path
+        mov rdx, [rbx + 40];             // ELVC_CTX_KEY_OFF
         mov rcx, [rsp + 0];              // window_ns (from stash)
         call elevate_request_write_frame;
         cmp rax, 0;
@@ -1002,9 +1003,9 @@ module ElevateClientSend = structure {
         cmp rax, 0;
         jne elcx_rx_out;                 // TIMEOUT / DENIED pass through
 
-        // ---- Step 6: validate grant subset ----
+        // ---- Step 6: the grant is the kind asked ----
         mov rdi, r14;                    // reply_buf
-        mov rsi, r12;                    // requested caps
+        mov rsi, r12;                    // kind
         call elevate_client_check_grant;
 
       elcx_rx_out:

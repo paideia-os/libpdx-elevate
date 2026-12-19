@@ -1,4 +1,4 @@
-// src/elevate_client_cap.pdx -- libpdx-elevate.M2-003 (paideia-os/libpdx-elevate#5)
+// src/kernel/elevate_client_cap.pdx -- libpdx-elevate.M2-003 (paideia-os/libpdx-elevate#5)
 //
 // Cap<KIND_ELEVATE_CHANNEL> with bounded-lifetime self-invalidation.
 //

@@ -83,19 +83,14 @@ module ElevateClientCtxExpansionTest = structure {
 
   pub let mut _ecxw_stage : u64 = 0
 
-  // 40-byte ctx buffer (5 words; the extended LE.M1-002 build-fix
-  // layout with the acquire-only mint_ctx_buf_ptr slot at [+32]).
-  // Stage 2's build-helper only writes words 0..3 (matching
-  // _elevate_client_build_default_ctx's 32-byte write), so the [+32]
-  // slot stays at whatever the .bss init leaves it (undefined, per
-  // @uninit); stage 6 explicitly populates [+32] to exercise the
-  // second gate on _acquire_ctx.
-  pub let mut _ecxw_ctx : [u64; 5] = uninit @align(64)
+  // An ELVC_CTX_BYTES ctx. The build helper leaves the acquire-only
+  // [+32] slot alone; stage 6 sets it to exercise _acquire_ctx's gate.
+  pub let mut _ecxw_ctx : [u64; 6] = uninit @align(64)
 
-  // 32-byte REQ / reply-frame scratch used by the ex_j full-flow
+  // ELEVATE_REQ_FRAME_BYTES request / reply scratch used by the ex_j full-flow
   // invocation in stage 7. Contents are not load-bearing; only
   // NON-NULL address is.
-  pub let mut _ecxw_req_buf   : [u64; 4] = uninit @align(32)
+  pub let mut _ecxw_req_buf   : [u64; 5] = uninit @align(32)
   pub let mut _ecxw_reply_buf : [u64; 4] = uninit @align(32)
 
   // 40-byte mint_ctx scratch. Retained (though unreferenced by the
@@ -131,7 +126,7 @@ module ElevateClientCtxExpansionTest = structure {
         // ------------------------------------------------------------
         // Stage 2: build-helper byte-identity.  Set target_fp_lo to
         // 0xC0DE, call _elevate_client_build_default_ctx with
-        // explicit_timeout=1234, then read back ctx[+0..+24] and
+        // explicit_timeout=1234 and key 0x77, then read back the ctx and
         // check every offset.  This is the single-point-of-truth for
         // the ctx layout every wrapper depends on.
         // ------------------------------------------------------------
@@ -141,10 +136,14 @@ module ElevateClientCtxExpansionTest = structure {
 
         mov rdi, 0xC0DE;
         call elevate_client_set_target_fp_lo;
+        mov rdi, 0x77;
+        call elevate_client_set_key;
 
         lea rdi, [rip + _ecxw_ctx];
         mov rsi, 1234;                   // explicit_timeout_ns
         call _elevate_client_build_default_ctx;
+        xor rdi, rdi;
+        call elevate_client_set_key;     // later stages send no key
 
         // ctx[+0] == 0xC0DE (target_fp_lo snapshot)
         lea r10, [rip + _ecxw_ctx];
@@ -166,6 +165,11 @@ module ElevateClientCtxExpansionTest = structure {
         // ctx[+24] == 1234 (explicit_timeout_ns forwarded verbatim)
         mov rax, [r10 + 24];
         cmp rax, 1234;
+        jne ecxw_fail_stage;
+
+        // ctx[+40] == 0x77 (ELVC_CTX_KEY_OFF: the key set above)
+        mov rax, [r10 + 40];
+        cmp rax, 0x77;
         jne ecxw_fail_stage;
 
         // ------------------------------------------------------------
@@ -251,7 +255,7 @@ module ElevateClientCtxExpansionTest = structure {
         // mint-slot gate, and _acquire_ctx does NOT accept an unset
         // [ctx+32] (a caller composing _acquire_ctx MUST populate the
         // 5th slot per the layout header in elevate_client_send.pdx).
-        // We reuse _ecxw_ctx (already 40 bytes / 5 words); target_fp_
+        // We reuse _ecxw_ctx; target_fp_
         // lo from stage 2 lives at [+0], irrelevant to this gate. We
         // explicitly zero [+32] here rather than trusting @uninit.
         // ------------------------------------------------------------

@@ -1,0 +1,247 @@
+// src/elevate_user.pdx -- the ring-3 client of svc.elevate-broker: raw syscalls and seeded caps only.
+//
+// A tool's _init_caps holds a send cap on the broker's endpoint and then a receive cap on the tool's
+// own reply endpoint; it passes the address of that pair as `seed` (paideia-os
+// design/capabilities/loader-seeded-slot-allocation.md). The wire is the broker's
+// (design/services/svc-elevate-broker-registration.md §2.5, ElevateRequest's ELEVATE_REQ_* / _REP_*).
+// A granted request fills a grant record that elevate_user_require re-checks before each privileged step.
+module ElevateUser = structure {
+
+  pub let ELVU_OK              : u64 = 0
+  pub let ELVU_ERR_BAD_BUF     : u64 = 0xFFFFEA80   // seed or grant is 0
+  pub let ELVU_ERR_BAD_SEED    : u64 = 0xFFFFEA81   // not a send cap on the broker's endpoint, then a receive cap
+  pub let ELVU_ERR_SEND        : u64 = 0xFFFFEA82   // the request was not delivered
+  pub let ELVU_ERR_RECV        : u64 = 0xFFFFEA83   // no reply to this request: recv failed, or only other ids came
+  pub let ELVU_ERR_DENIED      : u64 = 0xFFFFEA84   // the broker's policy refuses
+  pub let ELVU_ERR_BAD_REQUEST : u64 = 0xFFFFEA85   // the broker could not judge it (ELEVATE_REP_BAD_REQ, _BAD_KIND)
+  pub let ELVU_ERR_NO_GRANT    : u64 = 0xFFFFEA86
+  pub let ELVU_ERR_WRONG_KIND  : u64 = 0xFFFFEA87
+  pub let ELVU_ERR_WRONG_KEY   : u64 = 0xFFFFEA88
+  pub let ELVU_ERR_EXPIRED     : u64 = 0xFFFFEA89
+
+  // The seed: two _init_caps entries, each slot | kind << 16 | rights << 32, then the endpoint tail
+  // (id | direction << 16).
+  pub let ELVU_SEED_BYTES      : u64 = 32
+  pub let ELVU_BROKER_ENDPOINT : u64 = 16   // paideia-os ElevateBroker::ELEVATE_BROKER_ENDPOINT_ID
+
+  // A grant: what the broker granted and the clock ns it lapses at. Kind 0 is no grant.
+  pub let ELVU_GRANT_BYTES      : u64 = 24
+  pub let ELVU_GRANT_OFF_KIND   : u64 = 0
+  pub let ELVU_GRANT_OFF_KEY    : u64 = 8
+  pub let ELVU_GRANT_OFF_EXPIRE : u64 = 16
+
+  // Replies read before giving up. The reply endpoint holds one frame, so a dead client's unread
+  // verdict is the most that can come ahead of ours.
+  pub let ELVU_RECVS_MAX : u64 = 4
+
+  // elevate_user_request(kind, key, window_ns, seed, grant) -> ELVU_OK, an ELVU_ERR_*, or ELV_ERR_BAD_DUR
+  //   One request on the seeded caps, then its verdict. The grant is cleared first and filled only by
+  //   ELVJ_APR in a reply carrying this request's id. key is 0 for a kind that takes none.
+  pub let elevate_user_request : (u64, u64, u64, u64, u64) -> u64 !{mem, sysreg} @{cap, sched} =
+    fn (kind: u64) (key: u64) (window_ns: u64) (seed: u64) (grant: u64) -> unsafe {
+      effects: {mem, sysreg}, capabilities: {cap, sched},
+      justification: "Delivery is not consent, so every path but a matching grant leaves the record empty. The seed is checked before the send so a request never reaches another service. rbx keeps the grant, r12 the seed, r13 counts replies.",
+      block: {
+        push rbx;
+        push r12;
+        push r13;
+        sub rsp, 80;                     // request [0, 40), header [40], reply header [48], reply [56, 72)
+        mov rbx, r8;
+        mov r12, rcx;
+        cmp rbx, 0;
+        je  elvu_rq_bad_buf;
+        cmp r12, 0;
+        je  elvu_rq_bad_buf;
+        xor rax, rax;
+        mov [rbx + 0], rax;
+        mov [rbx + 8], rax;
+        mov [rbx + 16], rax;
+
+        // ---- The seed: KIND_IPC_ENDPOINT sending to the broker, then one receiving ----
+        mov rax, [r12 + 0];
+        shr rax, 16;
+        and rax, 0xFFFF;
+        cmp rax, 5;                      // KIND_IPC_ENDPOINT
+        jne elvu_rq_bad_seed;
+        mov rax, [r12 + 8];
+        mov r9, ELVU_BROKER_ENDPOINT;
+        cmp rax, r9;                     // direction 0 (send), the broker's endpoint
+        jne elvu_rq_bad_seed;
+        mov rax, [r12 + 16];
+        shr rax, 16;
+        and rax, 0xFFFF;
+        cmp rax, 5;
+        jne elvu_rq_bad_seed;
+        mov rax, [r12 + 24];
+        shr rax, 16;
+        cmp rax, 1;                      // direction 1 (receive)
+        jne elvu_rq_bad_seed;
+
+        // ---- The request; its id from the TSC, ordered across processes and never 0 ----
+        mov r10, rdx;                    // window_ns: rdtsc writes rdx
+        rdtsc;
+        shl rdx, 32;
+        or  rax, rdx;
+        cmp rax, 0;
+        jne elvu_rq_id;
+        mov rax, 1;
+      elvu_rq_id:
+        mov r8, rax;
+        mov rdx, rsi;                    // key
+        mov rsi, rdi;                    // kind
+        mov rcx, r10;
+        lea rdi, [rsp + 0];
+        call elevate_request_write_frame;
+        cmp rax, 0;
+        jne elvu_rq_out;                 // ELV_ERR_BAD_DUR: nothing sent
+
+        // ---- Its header: ELV_OP_REQ, version 1, the reply endpoint, the request's length ----
+        mov rcx, [r12 + 24];
+        and rcx, 0xFFFF;
+        shl rcx, 16;
+        mov rax, ELEVATE_REQ_FRAME_BYTES;
+        shl rax, 32;
+        or  rax, rcx;
+        or  rax, 0x101;
+        mov [rsp + 40], rax;
+
+        // The send's length is the header's own, so the two cannot disagree.
+        mov rdi, [r12 + 0];
+        and rdi, 0xFFFF;                 // the send slot
+        lea rsi, [rsp + 40];
+        lea rdx, [rsp + 0];
+        mov rcx, [rsp + 40];
+        shr rcx, 32;
+        call elevate_user_ipc_send;
+        cmp rax, 0;
+        jne elvu_rq_send_fail;
+
+        // ---- Replies: a frame that is not this request's answer is dropped ----
+        xor r13, r13;
+      elvu_rq_wait:
+        cmp r13, 4;                      // ELVU_RECVS_MAX
+        jae elvu_rq_recv_fail;
+        add r13, 1;
+        mov rdi, [r12 + 16];
+        and rdi, 0xFFFF;                 // the reply slot
+        lea rsi, [rsp + 48];
+        lea rdx, [rsp + 56];
+        mov rcx, ELEVATE_REP_BYTES;
+        call elevate_user_ipc_recv;
+        cmp rax, 0;
+        jl  elvu_rq_recv_fail;           // a negative errno
+        mov rcx, [rsp + 48];
+        and rcx, 0xFF;
+        cmp rcx, 0x81;                   // ELV_OP_REQ with the frame's reply bit
+        jne elvu_rq_wait;
+        mov rdx, rax;
+        lea rdi, [rsp + 0];
+        lea rsi, [rsp + 56];
+        call elevate_request_reply_check;
+        mov r10, ELV_ERR_STALE;
+        cmp rax, r10;
+        je  elvu_rq_wait;
+        cmp rax, 0;
+        jne elvu_rq_refused;
+
+        // ---- Granted: the record names what was asked and lapses a window from now ----
+        call elevate_user_clock_ns;
+        mov rcx, [rsp + 16];             // ELEVATE_REQ_OFF_WINDOW
+        add rax, rcx;
+        mov [rbx + 16], rax;
+        mov rax, [rsp + 8];              // ELEVATE_REQ_OFF_KEY
+        mov [rbx + 8], rax;
+        mov rax, [rsp + 0];              // ELEVATE_REQ_OFF_KIND, last: a record naming a kind is whole
+        mov [rbx + 0], rax;
+        xor rax, rax;
+        jmp elvu_rq_out;
+
+      elvu_rq_refused:
+        mov rcx, [rsp + 56];             // ELEVATE_REP_OFF_VERDICT
+        mov rax, ELVU_ERR_BAD_REQUEST;
+        mov r10, ELEVATE_REP_BAD_REQ;
+        cmp rcx, r10;
+        je  elvu_rq_out;
+        mov r10, ELEVATE_REP_BAD_KIND;
+        cmp rcx, r10;
+        je  elvu_rq_out;
+        mov rax, ELVU_ERR_DENIED;
+        jmp elvu_rq_out;
+
+      elvu_rq_bad_buf:
+        mov rax, ELVU_ERR_BAD_BUF;
+        jmp elvu_rq_out;
+      elvu_rq_bad_seed:
+        mov rax, ELVU_ERR_BAD_SEED;
+        jmp elvu_rq_out;
+      elvu_rq_send_fail:
+        mov rax, ELVU_ERR_SEND;
+        jmp elvu_rq_out;
+      elvu_rq_recv_fail:
+        mov rax, ELVU_ERR_RECV;
+      elvu_rq_out:
+        add rsp, 80;
+        pop r13;
+        pop r12;
+        pop rbx;
+        ret
+      }
+    }
+
+  // elevate_user_require(grant, kind, key) -> ELVU_OK | ELVU_ERR_NO_GRANT | _WRONG_KIND | _WRONG_KEY | _EXPIRED
+  //   Before each privileged step. A lapsed grant is cleared, so it cannot pass later either.
+  pub let elevate_user_require : (u64, u64, u64) -> u64 !{mem, sysreg} @{} =
+    fn (grant: u64) (kind: u64) (key: u64) -> unsafe {
+      effects: {mem, sysreg}, capabilities: {},
+      justification: "Kinds are policy rows, not bit masks: only the kind and key granted pass, so a grant for 0x1001 is not one for 0x1000.",
+      block: {
+        push rbx;
+        mov rbx, rdi;
+        mov rax, ELVU_ERR_NO_GRANT;
+        cmp rbx, 0;
+        je  elvu_rr_out;
+        mov rcx, [rbx + 0];
+        cmp rcx, 0;
+        je  elvu_rr_out;
+        mov rax, ELVU_ERR_WRONG_KIND;
+        cmp rcx, rsi;
+        jne elvu_rr_out;
+        mov rax, ELVU_ERR_WRONG_KEY;
+        mov rcx, [rbx + 8];
+        cmp rcx, rdx;
+        jne elvu_rr_out;
+        call elevate_user_clock_ns;
+        mov rcx, [rbx + 16];
+        cmp rax, rcx;
+        jae elvu_rr_lapsed;
+        xor rax, rax;
+        jmp elvu_rr_out;
+      elvu_rr_lapsed:
+        xor rax, rax;
+        mov [rbx + 0], rax;
+        mov [rbx + 8], rax;
+        mov [rbx + 16], rax;
+        mov rax, ELVU_ERR_EXPIRED;
+      elvu_rr_out:
+        pop rbx;
+        ret
+      }
+    }
+
+  // elevate_user_release(grant) -> (): the step is done; a later require refuses.
+  pub let elevate_user_release : (u64) -> () !{mem} @{} =
+    fn (grant: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Gives a grant up before its window ends, so nothing after the step can reuse it.",
+      block: {
+        cmp rdi, 0;
+        je  elvu_rl_out;
+        xor rax, rax;
+        mov [rdi + 0], rax;
+        mov [rdi + 8], rax;
+        mov [rdi + 16], rax;
+      elvu_rl_out:
+        ret
+      }
+    }
+}

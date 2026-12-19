@@ -1,4 +1,4 @@
-// src/elevate_client_journal.pdx -- libpdx-elevate.M3-001 (paideia-os/libpdx-elevate#6)
+// src/kernel/elevate_client_journal.pdx -- libpdx-elevate.M3-001 (paideia-os/libpdx-elevate#6)
 //
 // Request + response journal via libpdx-audit (extends UEJ_KIND_ELEVATE).
 //
@@ -1668,7 +1668,7 @@ module ElevateClientJournal = structure {
   pub let elevate_client_request_ex_j : (u64, u64, u64, u64, u64, u64) -> u64 !{mem} @{boot} =
     fn (caps: u64) (dur: u64) (req_buf: u64) (reply_ep_id: u64) (reply_buf: u64) (timeout_ns: u64) -> unsafe {
       effects: {mem}, capabilities: {boot},
-      justification: "libpdx-elevate.M3-001 (#6) refactored at LE.M1-002 (#20) into a THIN WRAPPER over elevate_client_request_ex_j_ctx: snapshots the three process-global mutables (_elevate_client_target_fp_lo, plus 0-means-default sentinels for fast/human timeout globals) into a stack-local 32-byte ctx buffer via _elevate_client_build_default_ctx, then delegates. This preserves the entry point's public signature exactly (no source break: `timeout_ns` semantics -- 0 auto-selects, >0 uses directly -- are preserved because the ctx variant's own timeout-resolution block substitutes the same defaults for 0 slots), matches today's globals-based behaviour byte-for-byte in the single-threaded-of-intent case (audit journal, wire hop, and cap grant are all identical), and does NOT introduce a race for concurrent callers because the snapshot is taken into stack-local storage -- each concurrent flow gets its own ctx buffer even though they read from the same global slot. Six callee-save pushes (rbx=caps, r12=dur, r13=req_buf, r14=reply_ep_id, r15=reply_buf, rbp=timeout_ns) + sub rsp, 40 for a 32-byte stack ctx at [rsp+0..+32) and an 8-byte alignment pad at [rsp+32..+40); total 88 bytes off entry rsp (16k+8), so pre-CALL rsp = 16(k-5) = 0 mod 16 -- aligned for BOTH _elevate_client_build_default_ctx AND elevate_client_request_ex_j_ctx. The build helper is a leaf (no CALL of its own, no callee-save writes) so pushing 6 callee-saves BEFORE the build call is safe. After the build, args are restored to rdi..r8 from callee-saves and r9 = lea [rsp+0] for the ctx buffer. Labels prefixed elcj_rx_ -- retained from the pre-refactor implementation for continuity, disjoint from elcj_xc_ (the ctx twin's prefix) and from every other elcj_* prefix in this file.",
+      justification: "A thin wrapper over elevate_client_request_ex_j_ctx: the default ctx snapshots the process globals (target fp, key) into this frame, so concurrent callers never share one.",
       block: {
         push rbx;
         push r12;
@@ -1676,7 +1676,7 @@ module ElevateClientJournal = structure {
         push r14;
         push r15;
         push rbp;
-        sub rsp, 40;                     // 32-byte ctx at [rsp+0..+32) + 8-byte pad
+        sub rsp, 56;                     // ELVC_CTX_BYTES ctx at [rsp+0], then a pad
 
         mov rbx, rdi;                    // caps
         mov r12, rsi;                    // dur
@@ -1700,7 +1700,7 @@ module ElevateClientJournal = structure {
         call elevate_client_request_ex_j_ctx;
         // rax already carries the delegated return -- fall through.
 
-        add rsp, 40;
+        add rsp, 56;
         pop rbp;
         pop r15;
         pop r14;

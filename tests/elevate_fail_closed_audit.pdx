@@ -84,10 +84,10 @@ module ElevateFailClosedAudit = structure {
 
   pub let mut _efaw_stage : u64 = 0
 
-  // 32-byte REQ scratch (contents not load-bearing; only the
+  // ELEVATE_REQ_FRAME_BYTES request scratch (contents not load-bearing; only the
   // non-null address is) + 32-byte reply-frame scratch this witness
   // poisons and re-reads after the failing call.
-  pub let mut _efaw_req_buf   : [u64; 4] = uninit @align(32)
+  pub let mut _efaw_req_buf   : [u64; 5] = uninit @align(32)
   pub let mut _efaw_reply_buf : [u64; 4] = uninit @align(32)
 
   // Size = byte length of the literal INCLUDING the trailing NUL.

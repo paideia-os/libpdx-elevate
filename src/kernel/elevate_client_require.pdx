@@ -1,4 +1,4 @@
-// src/elevate_client_require.pdx -- libpdx-elevate.ENH-002 (paideia-os/libpdx-elevate#13)
+// src/kernel/elevate_client_require.pdx -- libpdx-elevate.ENH-002 (paideia-os/libpdx-elevate#13)
 //
 // elevate_client_require -- per-op re-assert against a handle, no broker hop.
 //
@@ -21,23 +21,20 @@
 //                            which also fires the kernel-side revoke
 //                            the instant the deadline is found to have
 //                            passed (self-invalidation, M2-003).
-//   (b) caps still cover  -- (needed_caps & granted_caps) == needed_caps,
-//       this op            reading the shadow grant map ENH-001 bound
-//                          at acquire time (elevate_client_cap_
-//                          bind_grant).
+//   (b) same kind        -- the kind asked equals the kind granted in
+//                          the shadow grant map (elevate_client_cap_
+//                          bind_grant). Kinds are policy rows, not bit
+//                          masks: a grant for 0x1001 says nothing of 0x1000.
 //
 // "A recursive walk calls it once per item; the cost is a clock read"
 // (enhancement-plan.md §3) -- check_and_revoke's own cost is exactly
-// one hpet_now_ns() sample on the live-row path; the caps check below
-// it is a bitwise AND against an already-resident cache line.
+// one hpet_now_ns() sample on the live-row path; the kind check below
+// it is one compare against an already-resident cache line.
 //
 // A row never bound via elevate_client_acquire (i.e. minted directly
 // via elevate_client_cap_mint, bypassing bind_grant) has granted_caps
 // == 0 in the shadow map; elevate_client_require refuses such a row
-// with ELCA_ERR_NO_GRANT rather than treating an empty mask as "covers
-// nothing requested" (which would vacuously pass a needed_caps == 0
-// call) or "covers everything" (which would be the actual security
-// bug this file exists to prevent). Row 0 in the shadow map genuinely
+// with ELCC_ERR_NO_GRANT, so kind 0 never matches an unbound row. Row 0 in the shadow map genuinely
 // meaning "never bound" is exactly the ELCC_ERR_NO_GRANT convention
 // elevate_client_cap_bind_grant / _get_grant already establish.
 //
@@ -56,9 +53,8 @@
 //                                                passed (the kernel
 //                                                revoke has already
 //                                                fired or just did)
-//   0xFFFFEA61  ELCA_ERR_CAPS_INSUFFICIENT   -- needed_caps is not a
-//                                                subset of what this
-//                                                handle was granted
+//   0xFFFFEA61  ELCA_ERR_WRONG_KIND          -- the handle was granted
+//                                                another kind
 //   0xFFFFEA62  ELCA_ERR_SCOPE_MISMATCH      -- ENH-003 (#15): the
 //                                                handle has a bound
 //                                                scope (elevate_client_
@@ -80,7 +76,7 @@
 //                                                style refusal, the
 //                                                same family as
 //                                                ELCA_ERR_EXPIRED /
-//                                                _CAPS_INSUFFICIENT
+//                                                _WRONG_KIND
 //                                                above.  A derive
 //                                                attempt against a row
 //                                                whose bind_
@@ -103,7 +99,7 @@ module ElevateClientRequire = structure {
 
   pub let ELCA_OK                    : u64 = 0
   pub let ELCA_ERR_EXPIRED           : u64 = 0xFFFFEA60
-  pub let ELCA_ERR_CAPS_INSUFFICIENT : u64 = 0xFFFFEA61
+  pub let ELCA_ERR_WRONG_KIND        : u64 = 0xFFFFEA61
   pub let ELCA_ERR_SCOPE_MISMATCH    : u64 = 0xFFFFEA62
   // LE.M5-002 (#32): documentary only -- this constant is never
   // returned by an entry point IN this file.  See the file header
@@ -114,9 +110,9 @@ module ElevateClientRequire = structure {
   // ---- Stats ----
   //
   //   0 checks       every elevate_client_require call
-  //   1 live_ok      passed both the freshness and caps checks
+  //   1 live_ok      passed both the freshness and kind checks
   //   2 expired      refused: check_and_revoke reported the row gone
-  //   3 insufficient refused: needed_caps not covered by the grant
+  //   3 wrong_kind   refused: the grant is for another kind
   //   4..7 reserved
 
   pub let mut _elevate_client_require_stats : [u64; 8] = uninit @align(64)
@@ -124,7 +120,7 @@ module ElevateClientRequire = structure {
   pub let ELCA_ST_CHECKS           : u64 = 0
   pub let ELCA_ST_LIVE_OK          : u64 = 1
   pub let ELCA_ST_EXPIRED          : u64 = 2
-  pub let ELCA_ST_INSUFFICIENT     : u64 = 3
+  pub let ELCA_ST_WRONG_KIND       : u64 = 3
   pub let ELCA_ST_SCOPE_MISMATCH   : u64 = 4  // ENH-003 (#15)
   pub let ELCA_ST_BUDGET_EXHAUSTED : u64 = 5  // ENH-003 (#15)
   pub let ELCA_ST_MAX              : u64 = 8
@@ -186,15 +182,15 @@ module ElevateClientRequire = structure {
     }
 
   // ==========================================================================
-  // elevate_client_require(row_id, needed_caps)
-  //   -> ELCA_OK | ELCA_ERR_EXPIRED | ELCA_ERR_CAPS_INSUFFICIENT
+  // elevate_client_require(row_id, kind)
+  //   -> ELCA_OK | ELCA_ERR_EXPIRED | ELCA_ERR_WRONG_KIND
   //      | ELCC_ERR_BAD_ROW | ELCC_ERR_NO_DEADLINE | ELCC_ERR_NO_GRANT
   //
   // The per-op re-assert. No broker hop -- see the file header.
   //
   // Sequence:
   //   (1) elevate_client_cap_check_and_revoke(row_id):
-  //         ELCC_STATE_LIVE    -> continue to the caps check
+  //         ELCC_STATE_LIVE    -> continue to the kind check
   //         ELCC_STATE_REVOKED -> ELCA_ERR_EXPIRED (deadline passed;
   //                               kernel revoke fired just now or
   //                               earlier -- either way the handle is
@@ -203,29 +199,28 @@ module ElevateClientRequire = structure {
   //           (caller-side usage error: bad row_id, or a row that was
   //           never bound via elevate_client_cap_bind_expire /
   //           elevate_client_acquire)
-  //   (2) elevate_client_cap_get_grant(row_id) -> granted_caps.
-  //       granted_caps == 0 -> ELCC_ERR_NO_GRANT (never bound via
+  //   (2) elevate_client_cap_get_grant(row_id) -> granted kind.
+  //       0 -> ELCC_ERR_NO_GRANT (never bound via
   //       elevate_client_acquire / elevate_client_cap_bind_grant).
-  //   (3) (needed_caps & granted_caps) == needed_caps -> ELCA_OK,
-  //       else ELCA_ERR_CAPS_INSUFFICIENT.
+  //   (3) kind == granted kind -> ELCA_OK, else ELCA_ERR_WRONG_KIND.
   //
-  // Register plan: r12=row_id, r13=needed_caps. Two callee-save
+  // Register plan: r12=row_id, r13=kind. Two callee-save
   // pushes + one 8-byte alignment pad = 24 bytes; entry rsp%16==8 ->
   // (8-24) mod 16 == 0 so the nested calls (check_and_revoke,
   // get_grant, note) see aligned rsp.
   // ==========================================================================
 
   pub let elevate_client_require : (u64, u64) -> u64 !{mem} @{cap, boot} =
-    fn (row_id: u64) (needed_caps: u64) -> unsafe {
+    fn (row_id: u64) (kind: u64) -> unsafe {
       effects: {mem}, capabilities: {cap, boot},
-      justification: "libpdx-elevate.ENH-002 (#13): the per-op re-assert -- freshness (via elevate_client_cap_check_and_revoke, which itself needs {cap, boot} for the kernel revoke + hpet_now_ns chain) then caps-subset against the shadow grant map (elevate_client_cap_get_grant). Two callee-save pushes (r12=row_id, r13=needed_caps) + one 8-byte alignment pad = 24 bytes; entry rsp%16==8 -> (8-24) mod 16 == 0 so every nested call sees aligned rsp. Every call bumps ELCA_ST_CHECKS up front so a caller's stats read reflects attempted checks even on an early passthrough refusal. ELCC_ERR_BAD_ROW / ELCC_ERR_NO_DEADLINE / ELCC_ERR_NO_GRANT are NOT re-wrapped -- they identify a caller-side usage error (bad row_id, or a row never bound through the acquire path) distinct from a per-op refusal, so they keep their own 0xFFFFEA3* band. Labels prefixed elcq_rq_.",
+      justification: "The per-op re-assert: freshness through check_and_revoke, then the kind granted must be the kind asked. A bad or never-bound row keeps its ELCC_* code, a usage error rather than a refusal.",
       block: {
         push r12;
         push r13;
         sub rsp, 8;                      // alignment
 
         mov r12, rdi;                    // row_id
-        mov r13, rsi;                    // needed_caps
+        mov r13, rsi;                    // kind
 
         mov rdi, 0;                      // ELCA_ST_CHECKS
         call elevate_client_require_note;
@@ -252,12 +247,9 @@ module ElevateClientRequire = structure {
         cmp rax, 0;
         je  elcq_rq_no_grant;
 
-        // (3) Subset check: (needed & granted) == needed.
-        mov r10, rax;                    // granted_caps
-        mov rax, r13;                    // needed_caps
-        and rax, r10;
+        // (3) A grant covers exactly its own kind.
         cmp rax, r13;
-        jne elcq_rq_insufficient;
+        jne elcq_rq_wrong_kind;
 
         mov rdi, 1;                      // ELCA_ST_LIVE_OK
         call elevate_client_require_note;
@@ -276,10 +268,10 @@ module ElevateClientRequire = structure {
         pop r12;
         ret;
 
-      elcq_rq_insufficient:
-        mov rdi, 3;                      // ELCA_ST_INSUFFICIENT
+      elcq_rq_wrong_kind:
+        mov rdi, 3;                      // ELCA_ST_WRONG_KIND
         call elevate_client_require_note;
-        mov rax, 0xFFFFEA61;             // ELCA_ERR_CAPS_INSUFFICIENT
+        mov rax, 0xFFFFEA61;             // ELCA_ERR_WRONG_KIND
         add rsp, 8;
         pop r13;
         pop r12;
@@ -295,7 +287,7 @@ module ElevateClientRequire = structure {
     }
 
   // ==========================================================================
-  // elevate_client_require_j(actor_fp_lo, row_id, needed_caps)
+  // elevate_client_require_j(actor_fp_lo, row_id, kind)
   //   -> ELCA_OK | ELCA_ERR_* | ELCC_ERR_* | ELVJ_ERR_*
   //
   // ENH-004 (#16).  Audit-wrapped per-op re-assert: elevate_client_
@@ -307,7 +299,7 @@ module ElevateClientRequire = structure {
   //
   // ELVJ_ERR_OP_JOURNAL_FAIL on the journal step means the SAME thing
   // ELVJ_ERR_APR_JOURNAL_FAIL means at the acquire layer: the
-  // operation was authorized (the caller's needed_caps really were
+  // operation was authorized (the caller's kind really was
   // covered by a live handle) but the audit record recording that
   // fact did not land. Unlike a broken APR journal, there is no cap to
   // revoke here -- the handle itself is unaffected -- but the caller
@@ -316,15 +308,15 @@ module ElevateClientRequire = structure {
   // write out of band, or abort the operation if audit coverage is a
   // hard requirement for this caller).
   //
-  // Register plan: r12=row_id, r13=needed_caps, r14=actor_fp_lo. Three
+  // Register plan: r12=row_id, r13=kind, r14=actor_fp_lo. Three
   // callee-save pushes = 24 bytes; entry rsp%16==8 -> (8-24) mod 16 ==
   // 0, no pad needed (same shape as elevate_client_journal_req).
   // ==========================================================================
 
   pub let elevate_client_require_j : (u64, u64, u64) -> u64 !{mem} @{cap, boot} =
-    fn (actor_fp_lo: u64) (row_id: u64) (needed_caps: u64) -> unsafe {
+    fn (actor_fp_lo: u64) (row_id: u64) (kind: u64) -> unsafe {
       effects: {mem}, capabilities: {cap, boot},
-      justification: "libpdx-elevate.ENH-004 (#16): audit-wrapped per-op re-assert -- elevate_client_require then, only on success, elevate_client_journal_op. Three callee-save pushes (r12=row_id, r13=needed_caps, r14=actor_fp_lo) = 24 bytes; entry rsp%16==8 -> (8-24) mod 16 == 0, no pad needed, matching elevate_client_journal_req's shape. A refusal from elevate_client_require passes through unchanged with no journal attempt (see elevate_client_journal_op's doc for the rationale: journaling refusals would make the per-op write count meaningless as an amplification signal). capabilities {cap, boot} are the exact union of elevate_client_require's own {cap, boot} and elevate_client_journal_op's {} (mem only). Labels prefixed elcq_rj_.",
+      justification: "Journals one record per authorized use and none per refusal, so the record count against one grant stays an amplification signal.",
       block: {
         push r12;
         push r13;
@@ -332,17 +324,17 @@ module ElevateClientRequire = structure {
 
         mov r14, rdi;                    // actor_fp_lo
         mov r12, rsi;                    // row_id
-        mov r13, rdx;                    // needed_caps
+        mov r13, rdx;                    // kind
 
         mov rdi, r12;                    // row_id
-        mov rsi, r13;                    // needed_caps
+        mov rsi, r13;                    // kind
         call elevate_client_require;
         cmp rax, 0;
         jne elcq_rj_out;                 // refusal passthrough -- not journaled
 
         mov rdi, r14;                    // actor_fp_lo
         mov rsi, r12;                    // row_id
-        mov rdx, r13;                    // needed_caps
+        mov rdx, r13;                    // kind
         call elevate_client_journal_op;
         cmp rax, 256;                    // ELVJ_UEJ_SEQ_MAX
         jb  elcq_rj_success;
@@ -360,8 +352,8 @@ module ElevateClientRequire = structure {
     }
 
   // ==========================================================================
-  // elevate_client_require_scoped(row_id, needed_caps, scope_fp)
-  //   -> ELCA_OK | ELCA_ERR_EXPIRED | ELCA_ERR_CAPS_INSUFFICIENT
+  // elevate_client_require_scoped(row_id, kind, scope_fp)
+  //   -> ELCA_OK | ELCA_ERR_EXPIRED | ELCA_ERR_WRONG_KIND
   //      | ELCA_ERR_SCOPE_MISMATCH | ELCC_ERR_BUDGET_EXHAUSTED
   //      | ELCC_ERR_BAD_ROW | ELCC_ERR_NO_DEADLINE | ELCC_ERR_NO_GRANT
   //
@@ -369,7 +361,7 @@ module ElevateClientRequire = structure {
   // bindings a caller may have set on the handle via elevate_client_
   // cap_bind_scope / _bind_budget (elevate_client_cap.pdx): a scope
   // match and a budget consumption, exactly once per call, in that
-  // order after the base freshness+caps check.
+  // order after the base freshness+kind check.
   //
   // Neither binding is required: an unscoped handle (scope never
   // bound, or bound as 0) matches any scope_fp; an unbudgeted handle
@@ -378,7 +370,7 @@ module ElevateClientRequire = structure {
   // elevate_client_require -- this function is strictly additive.
   //
   // Sequence:
-  //   (1) elevate_client_require(row_id, needed_caps) -- non-zero
+  //   (1) elevate_client_require(row_id, kind) -- non-zero
   //       passes straight through (already the correct band).
   //   (2) elevate_client_cap_get_scope(row_id) -- if the returned
   //       scope is non-zero AND does not equal the caller's scope_fp,
@@ -390,22 +382,22 @@ module ElevateClientRequire = structure {
   //       just the first).
   //   (4) ELCA_OK.
   //
-  // Register plan: r12=row_id, r13=needed_caps, r14=scope_fp. Three
+  // Register plan: r12=row_id, r13=kind, r14=scope_fp. Three
   // callee-save pushes = 24 bytes; entry rsp%16==8 -> (8-24) mod 16 ==
   // 0, no pad needed.
   // ==========================================================================
 
   pub let elevate_client_require_scoped : (u64, u64, u64) -> u64 !{mem} @{cap, boot} =
-    fn (row_id: u64) (needed_caps: u64) (scope_fp: u64) -> unsafe {
+    fn (row_id: u64) (kind: u64) (scope_fp: u64) -> unsafe {
       effects: {mem}, capabilities: {cap, boot},
-      justification: "libpdx-elevate.ENH-003 (#15) with v1.1.2 label-prefix uniqueness fix (#44, LE.M1-polish G10): elevate_client_require plus scope-match and budget-consume, both additive and both no-ops on a handle that never bound them (0 = unscoped / unbudgeted). Three callee-save pushes (r12=row_id, r13=needed_caps, r14=scope_fp) = 24 bytes; entry rsp%16==8 -> (8-24) mod 16 == 0, no pad needed, matching elevate_client_journal_req's shape. Step order (freshness+caps, then scope, then budget) matters only for which stat bumps first on a multi-reason refusal; a caller sees exactly one refusal code either way since each step returns immediately. capabilities {cap, boot} are elevate_client_require's own (unchanged; get_scope and consume_budget both need {}, only {mem}). Labels prefixed elcq_sc_ (distinct from elevate_client_require_reset's elcq_rs_ so a future paideia-as label-scope tightening from function-scope to file-scope would not collide).",
+      justification: "elevate_client_require, then the scope and budget a handle may carry; a handle that bound neither behaves as plain require.",
       block: {
         push r12;
         push r13;
         push r14;
 
         mov r12, rdi;                    // row_id
-        mov r13, rsi;                    // needed_caps
+        mov r13, rsi;                    // kind
         mov r14, rdx;                    // scope_fp
 
         mov rdi, r12;
