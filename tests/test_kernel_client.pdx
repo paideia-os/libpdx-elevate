@@ -9,6 +9,7 @@ module TestKernelClient = structure {
   pub let mut _tkc_req_buf   : [u64; 5] = uninit @align(8)
   pub let mut _tkc_reply_buf : [u64; 4] = uninit @align(8)
   pub let mut _tkc_ctx       : [u64; 6] = uninit @align(8)   // ELVC_CTX_BYTES
+  pub let mut _tkc_take_max  : u64 = uninit @align(8)        // the dst_max the last take was given
 
   pub let hpet_now_ns : () -> u64 !{} @{} =
     fn () -> unsafe {
@@ -51,11 +52,13 @@ module TestKernelClient = structure {
       }
     }
 
-  pub let endpoint_take_pending : (u64, u64, u64) -> u64 !{mem} @{} =
-    fn (id: u64) (hdr_out: u64) (payload_out: u64) -> unsafe {
+  pub let endpoint_take_pending : (u64, u64, u64, u64) -> u64 !{mem} @{} =
+    fn (id: u64) (hdr_out: u64) (payload_out: u64) (dst_max: u64) -> unsafe {
       effects: {mem}, capabilities: {},
-      justification: "The broker's grant for the request just sent: ELVJ_APR and its id.",
+      justification: "The broker's grant for the request just sent: ELVJ_APR and its id. Records dst_max, which the kernel bounds the copy by.",
       block: {
+        lea r8, [rip + _tkc_take_max];
+        mov [r8], rcx;
         xor rax, rax;
         mov [rsi], rax;
         mov rax, 0xFFFFEBA1;                     // ELVJ_APR
@@ -262,6 +265,11 @@ module TestKernelClient = structure {
         lea r8, [rip + _tkc_reply_buf];
         mov rcx, [r8 + 8];
         cmp rcx, 0x1004;                         // the granted kind
+        jne tkc_rk2_out;
+        mov rax, 7;
+        lea r8, [rip + _tkc_take_max];
+        mov rcx, [r8];
+        cmp rcx, 16;                             // the take was bounded by the reply's size
         jne tkc_rk2_out;
 
         xor rdi, rdi;

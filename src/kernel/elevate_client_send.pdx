@@ -536,6 +536,7 @@ module ElevateClientSend = structure {
         mov rdi, rbx;
         lea rsi, [rip + _elevate_client_recv_hdr_scratch];
         mov rdx, r12;
+        mov rcx, 16;                     // ELVBD_REPLY_BYTES: what reply_buf receives
         call endpoint_take_pending;
         mov r10, 0xFFFFFFFFFFFFFFFF;     // PENDING_TAKE_EMPTY
         cmp rax, r10;
@@ -1114,6 +1115,7 @@ module ElevateClientSend = structure {
         mov rdi, rbx;
         lea rsi, [rip + _elevate_client_drain_hdr_scratch];
         lea rdx, [rip + _elevate_client_drain_payload_scratch];
+        mov rcx, 32;                     // the scratch's size (ELVS_EXP_PAYLOAD_BYTES)
         call endpoint_take_pending;
         mov r10, 0xFFFFFFFFFFFFFFFF;     // PENDING_TAKE_EMPTY
         cmp rax, r10;
