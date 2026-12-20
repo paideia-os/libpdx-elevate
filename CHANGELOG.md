@@ -14,6 +14,12 @@ _No pending entries._
 
 ---
 
+## [4.0.0] — 2026-12-19
+
+- `elevate_user_request` sends a 32-byte IPC v2 header whose xfer[0] is `ELVU_XFER_REPLY` of the seeded reply slot, so the broker answers the handle it receives rather than a reply id (paideia-os per-task-cspace step 4, #2791). The seed check accepts a badged send cap (the broker reads the badge as the asker) and a reply endpoint with any id, so a fresh endpoint passes.
+
+---
+
 ## [3.1.0] — 2026-12-19
 
 - `ElevateUser` names the broker's policy kinds its callers ask for, `ELVU_KIND_MOUNT_ROOT` and `ELVU_KIND_PDXFS_ADMIN`, so rm, mkfs.pdxfs, mount.pdxfs and umount.pdxfs reach the broker through `elevate_user_*` (paideia-os #2797).

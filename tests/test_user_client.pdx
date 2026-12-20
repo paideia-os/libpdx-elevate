@@ -7,31 +7,32 @@
 
 module TestUserClient = structure {
 
-  // mv's seed: a send cap (slot 22) on the broker's endpoint 16, a receive cap (slot 23) on endpoint 28.
+  // mv's seed: a send cap (slot 22) on the broker's endpoint 16 badged 28, a fresh reply endpoint (slot 23).
   pub let _tuc_seed : [u64; 4] = [
     0x0000000A00050016,
-    0x0000000000000010,
+    0x0000001C00000010,
     0x0000000900050017,
-    0x000000000001001C
+    0x000000000001FFFF
   ]
-  // A send cap on endpoint 17: the request would reach another service.
+  // A badged send cap on endpoint 17: the request would reach another service.
   pub let _tuc_seed_other_ep : [u64; 4] = [
     0x0000000A00050016,
-    0x0000000000000011,
+    0x0000001C00000011,
     0x0000000900050017,
-    0x000000000001001C
+    0x000000000001FFFF
   ]
   // A reply entry that only sends.
   pub let _tuc_seed_no_recv : [u64; 4] = [
     0x0000000A00050016,
-    0x0000000000000010,
+    0x0000001C00000010,
     0x0000000900050017,
-    0x000000000000001C
+    0x000000000000FFFF
   ]
 
   pub let mut _tuc_grant   : [u64; 3] = uninit @align(8)
   pub let mut _tuc_args    : [u64; 4] = uninit @align(8)   // the send's slot, header, payload, length
   pub let mut _tuc_hdr     : u64      = uninit @align(8)   // the header the send carried
+  pub let mut _tuc_xfer    : [u64; 2] = uninit @align(8)   // and its two transfer words
   pub let mut _tuc_req     : [u64; 5] = uninit @align(8)   // and the request
   pub let mut _tuc_rargs   : [u64; 4] = uninit @align(8)   // the last recv's slot, header, payload, max
   pub let mut _tuc_sends   : u64 = uninit @align(8)
@@ -59,6 +60,11 @@ module TestUserClient = structure {
         mov [rip + _tuc_sends], rax;
         cmp rsi, 0;
         je  tuc_send_efault;
+        mov rax, [rsi + 8];
+        mov [rip + _tuc_xfer], rax;
+        lea r8, [rip + _tuc_xfer];
+        mov rax, [rsi + 16];
+        mov [r8 + 8], rax;
         mov rax, [rsi];
         mov [rip + _tuc_hdr], rax;
         lea r8, [rip + _tuc_req];
@@ -301,7 +307,16 @@ module TestUserClient = structure {
         mov rdx, rcx;
         shl rcx, 32;
         shr rcx, 32;
-        cmp rcx, 0x1C0101;                       // reply endpoint 28, version 1, ELV_OP_REQ
+        cmp rcx, 0x201;                          // IPC v2 header, ELV_OP_REQ, no reply id
+        jne tuc_gr_out;
+        mov rax, 17;
+        lea r8, [rip + _tuc_xfer];
+        mov rcx, [r8 + 0];
+        cmp rcx, 0x30017;                        // xfer[0]: IPC_XFER_REPLY of the seeded reply slot
+        jne tuc_gr_out;
+        mov rax, 18;
+        mov rcx, [r8 + 8];
+        cmp rcx, 0;                              // xfer[1]: nothing
         jne tuc_gr_out;
         mov rax, 5;
         shr rdx, 32;

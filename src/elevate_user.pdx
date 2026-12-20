@@ -1,8 +1,8 @@
 // src/elevate_user.pdx -- the ring-3 client of svc.elevate-broker: raw syscalls and seeded caps only.
 //
-// A tool's _init_caps holds a send cap on the broker's endpoint and then a receive cap on the tool's
-// own reply endpoint; it passes the address of that pair as `seed` (paideia-os
-// design/capabilities/loader-seeded-slot-allocation.md). The wire is the broker's
+// A tool's _init_caps holds a send cap on the broker's endpoint, badged with the tool's asker id, and
+// then a receive cap on the tool's own reply endpoint; it passes the address of that pair as `seed`.
+// The request carries a reply handle on that endpoint (paideia-os IPC v2). The wire is the broker's
 // (design/services/svc-elevate-broker-registration.md §2.5, ElevateRequest's ELEVATE_REQ_* / _REP_*).
 // A granted request fills a grant record that elevate_user_require re-checks before each privileged step.
 module ElevateUser = structure {
@@ -20,9 +20,14 @@ module ElevateUser = structure {
   pub let ELVU_ERR_EXPIRED     : u64 = 0xFFFFEA89
 
   // The seed: two _init_caps entries, each slot | kind << 16 | rights << 32, then the endpoint tail
-  // (id | direction << 16).
+  // (id | direction << 16 | badge << 32).
   pub let ELVU_SEED_BYTES      : u64 = 32
   pub let ELVU_BROKER_ENDPOINT : u64 = 16   // paideia-os ElevateBroker::ELEVATE_BROKER_ENDPOINT_ID
+
+  // paideia-os IPC v2: the request's 32-byte header, whose xfer[0] hands the broker a reply handle.
+  pub let ELVU_HDR_V2       : u64 = 2
+  pub let ELVU_HDR_V2_BYTES : u64 = 32
+  pub let ELVU_XFER_REPLY   : u64 = 3       // IPC_XFER_REPLY
 
   // Policy kinds a tool asks for: mirrors of paideia-os src/user/elevate_broker/policy.pdx's R_*.
   pub let ELVU_KIND_MOUNT_ROOT  : u64 = 0x1002
@@ -49,7 +54,7 @@ module ElevateUser = structure {
         push rbx;
         push r12;
         push r13;
-        sub rsp, 80;                     // request [0, 40), header [40], reply header [48], reply [56, 72)
+        sub rsp, 96;                     // request [0, 40), header [40, 72), reply header [72], reply [80, 96)
         mov rbx, r8;
         mov r12, rcx;
         cmp rbx, 0;
@@ -61,13 +66,14 @@ module ElevateUser = structure {
         mov [rbx + 8], rax;
         mov [rbx + 16], rax;
 
-        // ---- The seed: KIND_IPC_ENDPOINT sending to the broker, then one receiving ----
+        // ---- The seed: KIND_IPC_ENDPOINT sending to the broker, any badge, then one receiving ----
         mov rax, [r12 + 0];
         shr rax, 16;
         and rax, 0xFFFF;
         cmp rax, 5;                      // KIND_IPC_ENDPOINT
         jne elvu_rq_bad_seed;
         mov rax, [r12 + 8];
+        and rax, 0xFFFFFFFF;             // the badge is the broker's to read
         mov r9, ELVU_BROKER_ENDPOINT;
         cmp rax, r9;                     // direction 0 (send), the broker's endpoint
         jne elvu_rq_bad_seed;
@@ -78,7 +84,8 @@ module ElevateUser = structure {
         jne elvu_rq_bad_seed;
         mov rax, [r12 + 24];
         shr rax, 16;
-        cmp rax, 1;                      // direction 1 (receive)
+        and rax, 3;
+        cmp rax, 1;                      // direction 1 (receive), any endpoint (a fresh one has no fixed id)
         jne elvu_rq_bad_seed;
 
         // ---- The request; its id from the TSC, ordered across processes and never 0 ----
@@ -99,15 +106,18 @@ module ElevateUser = structure {
         cmp rax, 0;
         jne elvu_rq_out;                 // ELV_ERR_BAD_DUR: nothing sent
 
-        // ---- Its header: ELV_OP_REQ, version 1, the reply endpoint, the request's length ----
-        mov rcx, [r12 + 24];
-        and rcx, 0xFFFF;
-        shl rcx, 16;
+        // ---- Its header: ELV_OP_REQ, ELVU_HDR_V2, the request's length; xfer[0] = a reply handle ----
         mov rax, ELEVATE_REQ_FRAME_BYTES;
         shl rax, 32;
-        or  rax, rcx;
-        or  rax, 0x101;
+        or  rax, 0x201;
         mov [rsp + 40], rax;
+        mov rax, [r12 + 16];
+        and rax, 0xFFFF;                 // the reply slot
+        or  rax, 0x30000;                // ELVU_XFER_REPLY << 16
+        mov [rsp + 48], rax;
+        xor rax, rax;
+        mov [rsp + 56], rax;
+        mov [rsp + 64], rax;
 
         // The send's length is the header's own, so the two cannot disagree.
         mov rdi, [r12 + 0];
@@ -128,19 +138,19 @@ module ElevateUser = structure {
         add r13, 1;
         mov rdi, [r12 + 16];
         and rdi, 0xFFFF;                 // the reply slot
-        lea rsi, [rsp + 48];
-        lea rdx, [rsp + 56];
+        lea rsi, [rsp + 72];
+        lea rdx, [rsp + 80];
         mov rcx, ELEVATE_REP_BYTES;
         call elevate_user_ipc_recv;
         cmp rax, 0;
         jl  elvu_rq_recv_fail;           // a negative errno
-        mov rcx, [rsp + 48];
+        mov rcx, [rsp + 72];
         and rcx, 0xFF;
         cmp rcx, 0x81;                   // ELV_OP_REQ with the frame's reply bit
         jne elvu_rq_wait;
         mov rdx, rax;
         lea rdi, [rsp + 0];
-        lea rsi, [rsp + 56];
+        lea rsi, [rsp + 80];
         call elevate_request_reply_check;
         mov r10, ELV_ERR_STALE;
         cmp rax, r10;
@@ -161,7 +171,7 @@ module ElevateUser = structure {
         jmp elvu_rq_out;
 
       elvu_rq_refused:
-        mov rcx, [rsp + 56];             // ELEVATE_REP_OFF_VERDICT
+        mov rcx, [rsp + 80];             // ELEVATE_REP_OFF_VERDICT
         mov rax, ELVU_ERR_BAD_REQUEST;
         mov r10, ELEVATE_REP_BAD_REQ;
         cmp rcx, r10;
@@ -184,7 +194,7 @@ module ElevateUser = structure {
       elvu_rq_recv_fail:
         mov rax, ELVU_ERR_RECV;
       elvu_rq_out:
-        add rsp, 80;
+        add rsp, 96;
         pop r13;
         pop r12;
         pop rbx;
