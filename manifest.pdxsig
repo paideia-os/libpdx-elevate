@@ -29,7 +29,7 @@
 schema-version        = 1
 tool-name             = libpdx-elevate
 tool-kind             = shared-library
-version               = 4.0.0
+version               = 5.0.0
 released              = 2026-12-19
 source-repo           = https://github.com/paideia-os/libpdx-elevate
 source-commit         = 6d74d970b706e663ef40fe3192a706a4240e11e8

@@ -12,7 +12,8 @@ last-audit attribution getters) — Wave R cohort, landed 2026-09-13
 (#23, #24, #25, #33, #34); **LE.M1-003 v1.1.0 signed release cut on
 2026-09-11 (#21)** — consolidates the retired v1.1.1 / v1.1.2 landing
 markers into the first authoritative post-v1.0.0 signed tag
-**Version:** 4.0.0 (2026-12-19) IPC v2 requests carry a reply handle; badged send caps and fresh reply endpoints in the seed;
+**Version:** 5.0.0 (2026-12-19) the seed's send cap is the broker's KSVC_REF row;
+4.0.0 (2026-12-19) IPC v2 requests carry a reply handle; badged send caps and fresh reply endpoints in the seed;
 3.1.0 (2026-12-19) `ELVU_KIND_*` policy kinds for the ring-3 client's callers;
 3.0.0 (2026-12-19) ring-3 client in `src/`, kernel-side set in `src/kernel/`, kinds compared for equality;
 2.0.0 (2026-12-19) svc.elevate-broker request layout and reply id;

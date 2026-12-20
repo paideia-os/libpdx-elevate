@@ -9,7 +9,7 @@ module ElevateUser = structure {
 
   pub let ELVU_OK              : u64 = 0
   pub let ELVU_ERR_BAD_BUF     : u64 = 0xFFFFEA80   // seed or grant is 0
-  pub let ELVU_ERR_BAD_SEED    : u64 = 0xFFFFEA81   // not a send cap on the broker's endpoint, then a receive cap
+  pub let ELVU_ERR_BAD_SEED    : u64 = 0xFFFFEA81   // not the broker's KSVC_REF send cap, then a receive cap
   pub let ELVU_ERR_SEND        : u64 = 0xFFFFEA82   // the request was not delivered
   pub let ELVU_ERR_RECV        : u64 = 0xFFFFEA83   // no reply to this request: recv failed, or only other ids came
   pub let ELVU_ERR_DENIED      : u64 = 0xFFFFEA84   // the broker's policy refuses
@@ -19,10 +19,10 @@ module ElevateUser = structure {
   pub let ELVU_ERR_WRONG_KEY   : u64 = 0xFFFFEA88
   pub let ELVU_ERR_EXPIRED     : u64 = 0xFFFFEA89
 
-  // The seed: two _init_caps entries, each slot | kind << 16 | rights << 32, then the endpoint tail
-  // (id | direction << 16 | badge << 32).
+  // The seed: two _init_caps entries, each slot | kind << 16 | rights << 32, then the target: the broker's
+  // service (KSVC_REF | ELVU_BROKER_KSVC | badge << 32), then a fresh endpoint (id | direction << 16).
   pub let ELVU_SEED_BYTES      : u64 = 32
-  pub let ELVU_BROKER_ENDPOINT : u64 = 16   // paideia-os ElevateBroker::ELEVATE_BROKER_ENDPOINT_ID
+  pub let ELVU_BROKER_KSVC     : u64 = 5    // paideia-os Ksvc::KSVC_ELEVATE_SEND
 
   // paideia-os IPC v2: the request's 32-byte header, whose xfer[0] hands the broker a reply handle.
   pub let ELVU_HDR_V2       : u64 = 2
@@ -73,9 +73,11 @@ module ElevateUser = structure {
         cmp rax, 5;                      // KIND_IPC_ENDPOINT
         jne elvu_rq_bad_seed;
         mov rax, [r12 + 8];
+        cmp rax, 0;
+        jge elvu_rq_bad_seed;            // KSVC_REF is bit 63
         and rax, 0xFFFFFFFF;             // the badge is the broker's to read
-        mov r9, ELVU_BROKER_ENDPOINT;
-        cmp rax, r9;                     // direction 0 (send), the broker's endpoint
+        mov r9, ELVU_BROKER_KSVC;
+        cmp rax, r9;                     // the kernel's send row on the broker's endpoint
         jne elvu_rq_bad_seed;
         mov rax, [r12 + 16];
         shr rax, 16;

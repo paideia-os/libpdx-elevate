@@ -7,24 +7,30 @@
 
 module TestUserClient = structure {
 
-  // mv's seed: a send cap (slot 22) on the broker's endpoint 16 badged 28, a fresh reply endpoint (slot 23).
+  // mv's seed: a send cap (slot 22) on the broker's service badged 28, a fresh reply endpoint (slot 23).
   pub let _tuc_seed : [u64; 4] = [
     0x0000000A00050016,
-    0x0000001C00000010,
+    0x8000001C00000005,
     0x0000000900050017,
     0x000000000001FFFF
   ]
-  // A badged send cap on endpoint 17: the request would reach another service.
+  // A badged send cap on another service, then a raw id: the request would not reach the broker's row.
   pub let _tuc_seed_other_ep : [u64; 4] = [
     0x0000000A00050016,
-    0x0000001C00000011,
+    0x8000001C00000002,
+    0x0000000900050017,
+    0x000000000001FFFF
+  ]
+  pub let _tuc_seed_raw_ep : [u64; 4] = [
+    0x0000000A00050016,
+    0x0000001C00000010,
     0x0000000900050017,
     0x000000000001FFFF
   ]
   // A reply entry that only sends.
   pub let _tuc_seed_no_recv : [u64; 4] = [
     0x0000000A00050016,
-    0x0000001C00000010,
+    0x8000001C00000005,
     0x0000000900050017,
     0x000000000000FFFF
   ]
@@ -545,7 +551,7 @@ module TestUserClient = structure {
   pub let elevate_user_case_bad_seed : () -> u64 !{mem} @{} =
     fn () -> unsafe {
       effects: {mem}, capabilities: {},
-      justification: "A seed that sends anywhere but the broker, or cannot receive the reply, sends nothing.",
+      justification: "A seed that sends anywhere but the broker's kernel row, or cannot receive the reply, sends nothing.",
       block: {
         sub rsp, 8;
         xor rdi, rdi;
@@ -565,6 +571,14 @@ module TestUserClient = structure {
         call tuc_req;
         mov rcx, rax;
         mov rax, 2;
+        mov r9, ELVU_ERR_BAD_SEED;
+        cmp rcx, r9;
+        jne tuc_bs_out;
+        lea rdi, [rip + _tuc_seed_raw_ep];
+        mov rsi, 60000000000;
+        call tuc_req;
+        mov rcx, rax;
+        mov rax, 5;
         mov r9, ELVU_ERR_BAD_SEED;
         cmp rcx, r9;
         jne tuc_bs_out;
