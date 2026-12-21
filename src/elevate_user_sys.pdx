@@ -2,10 +2,7 @@
 // stand in for them (`--wrap` reaches only calls that cross an object).
 module ElevateUserSys = structure {
 
-  // Not pub: a tool linking this library has its own SYS_* names.
-  let SYS_IPC_RECV      : u64 = 40
-  let SYS_IPC_SEND      : u64 = 42
-  let SYS_CLOCK_READ_NS : u64 = 66
+  // SYS_* name KernelIface's constants: an image that links this library links kernel_iface.o.
 
   // elevate_user_ipc_send(cap_slot, hdr_va, payload_va, payload_len) -> 0 once delivered
   //   Anything else (a small positive SYS_IPC_SEND_ERR_*, or a negative errno) left it undelivered.

@@ -14,6 +14,12 @@ _No pending entries._
 
 ---
 
+## [5.1.0] — 2026-12-20
+
+- `elevate_user_sys` names `SYS_IPC_SEND`, `SYS_IPC_RECV` and `SYS_CLOCK_READ_NS` from paideia-os's `KernelIface` (paideia-os#2814). Needs `kernel_iface.o` in the image's link.
+
+---
+
 ## [5.0.0] — 2026-12-19
 
 - The seed's send entry is the broker's kernel row, `KSVC_REF | ELVU_BROKER_KSVC` (paideia-os per-task-cspace step 5); a raw endpoint id is refused before the send. `ELVU_BROKER_ENDPOINT` is gone.
